@@ -52,7 +52,7 @@ justify it, and every autonomous action passes through scope rules, approval gat
 ```bash
 git clone https://github.com/BaaRai/ARTEX.git
 cd ARTEX
-cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN (and optionally an LLM key)
+cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24), ARTEX_RUNNER_TOKEN (openssl rand -hex 32), optionally an LLM key
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d            # starts PostgreSQL, the panel and the runner
@@ -415,7 +415,7 @@ Build from a checkout with Docker Compose:
 ```bash
 git clone https://github.com/BaaRai/ARTEX.git
 cd ARTEX
-cp .env.example .env            # set POSTGRES_PASSWORD, optionally ANTHROPIC_API_KEY
+cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24), optionally ANTHROPIC_API_KEY
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d
@@ -468,6 +468,8 @@ In `docker-compose.yml` and `docker-compose.ghcr.yml`, `POSTGRES_PASSWORD` is pa
 its own variable. The server percent-encodes it into the connection URL, so a password may contain
 `/`, `?`, `%`, `@`, `:` or spaces. In `.env`, quote a value that contains `#`, and write `$$` for a
 literal `$`. The `ARTEX_PG_*` variables take the password raw; quote it in a shell.
+`POSTGRES_PASSWORD` is required: an empty value or the old example `change-me-please` is rejected
+by `install.sh`/`update.sh`, and Compose refuses to start with it empty.
 
 The image includes a scanner toolchain (`nmap`, `nuclei`, `httpx`, `katana`, `ffuf`, `dalfox`,
 `sqlmap`, `ripgrep`, `curl`, `npm`, …), baked nuclei templates
@@ -487,7 +489,7 @@ checkout build. It pins `0.7.1` unless `ARTEX_IMAGE_TAG` overrides it. Download 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/BaaRai/ARTEX/main/docker-compose.ghcr.yml
 curl -fsSLO https://raw.githubusercontent.com/BaaRai/ARTEX/main/.env.example
-cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN (openssl rand -hex 32)
+cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24), ARTEX_RUNNER_TOKEN (openssl rand -hex 32)
 docker compose -f docker-compose.ghcr.yml --profile build-only pull
 # --profile build-only also pulls artex-worker and artex-egress-proxy. The runner
 # starts them per task; without them the stack looks healthy but the first task fails.

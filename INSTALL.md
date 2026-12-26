@@ -49,19 +49,21 @@ docker compose logs artex | grep "Setup token"
 ```bash
 git clone https://github.com/BaaRai/ARTEX.git
 cd ARTEX
-[ -f .env ] || cp .env.example .env   # set POSTGRES_PASSWORD, optionally an LLM key
-# set ARTEX_RUNNER_TOKEN too: Compose refuses to start while it is empty
-# (openssl rand -hex 32)
+[ -f .env ] || cp .env.example .env && chmod 600 .env
+# set POSTGRES_PASSWORD (openssl rand -base64 24) and ARTEX_RUNNER_TOKEN
+# (openssl rand -hex 32); Compose refuses to start while either is empty
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d
 docker compose logs artex | grep "Setup token"
 ```
 
-`ARTEX_RUNNER_TOKEN` is empty in `.env.example` on purpose: it is a secret shared by the panel and
-the runner, so each installation needs its own value. Paste what `openssl rand -hex 32` prints after
-`ARTEX_RUNNER_TOKEN=` before the first `docker compose` command. In PowerShell, where `cp` and
-`openssl` may be missing, the same two steps are:
+`POSTGRES_PASSWORD` and `ARTEX_RUNNER_TOKEN` are empty in `.env.example` on purpose: each
+installation needs its own values. Paste what `openssl rand -base64 24` prints after
+`POSTGRES_PASSWORD=` and what `openssl rand -hex 32` prints after `ARTEX_RUNNER_TOKEN=` before the
+first `docker compose` command. `install.sh` and `update.sh` reject the old example value
+`change-me-please`. In PowerShell, where `cp` and `openssl` may be missing, generate both values
+the same way (the batch below prints one value):
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }   # keeps an existing .env

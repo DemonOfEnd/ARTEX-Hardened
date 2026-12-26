@@ -325,10 +325,11 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh build.sh scripts/backup.sh scripts/test-backup-env.sh scripts/check-migration-overlap.sh scripts/rotate-secrets.sh scripts/test-rotate-secrets.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-bot-mention.sh scripts/test-start-sh.sh scripts/test-docker-sock.sh scripts/test-runner-token.sh scripts/test-verify.sh scripts/test-build-packaging.sh deploy/helm/test/check.sh deploy/helm/test/e2e-k3d.sh scripts/test-reset-password.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh build.sh scripts/backup.sh scripts/test-backup-env.sh scripts/check-migration-overlap.sh scripts/rotate-secrets.sh scripts/test-rotate-secrets.sh scripts/rotate-runner-token.sh scripts/test-rotate-runner-token.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-bot-mention.sh scripts/test-start-sh.sh scripts/test-docker-sock.sh scripts/test-runner-token.sh scripts/test-verify.sh scripts/test-build-packaging.sh scripts/test-hardening-stage1.sh scripts/test-hardening-stage2.sh scripts/artex-vm.sh scripts/test-sec01-vm.sh deploy/helm/test/check.sh deploy/helm/test/e2e-k3d.sh scripts/test-reset-password.sh
       - run: bash scripts/test-verify.sh
       - run: bash scripts/test-backup-env.sh
       - run: bash scripts/test-rotate-secrets.sh
+      - run: bash scripts/test-rotate-runner-token.sh
       - run: bash scripts/test-reset-password.sh
       - run: bash scripts/test-extract-changelog-section.sh
       # start.sh is the Docker ENTRYPOINT and runs under dash there, as /bin/sh does here.
@@ -336,6 +337,9 @@ jobs:
       - run: bash scripts/test-build-packaging.sh
       - run: bash scripts/test-docker-sock.sh
       - run: bash scripts/test-runner-token.sh
+      - run: bash scripts/test-hardening-stage1.sh
+      - run: bash scripts/test-hardening-stage2.sh
+      - run: bash scripts/test-sec01-vm.sh
       # The triage bot's repository summary must expose every top-level
       # directory; a truncated file list once made it deny that docs/ and
       # scripts/benchmark/ exist.

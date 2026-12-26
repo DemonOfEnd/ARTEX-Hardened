@@ -18,13 +18,38 @@ BUILD_REVISION=""
 set_env(){
   local key="$1" value="$2" tmp
   tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' RETURN
   awk -v k="$key" -v v="$value" '
     $0 ~ "^" k "=" { print k "=" v; found=1; next }
     { print }
     END { if (!found) print k "=" v }
   ' .env > "$tmp"
-  chmod --reference=.env "$tmp" 2>/dev/null || true
+  # .env holds secrets (DB password, API keys, runner token): never inherit a
+  # wider mode from the file being replaced.
+  chmod 600 "$tmp"
   mv "$tmp" .env
+  trap - RETURN
+}
+
+# sed_env edits .env in place with a private backup, which is removed on both
+# success and failure, and keeps .env at mode 600. sed -i.bak used to leave
+# .env.bak (same secrets) behind when the edit or the script failed.
+sed_env(){
+  local expr="$1" rc=0
+  ( umask 077; trap 'rm -f .env.bak' EXIT; sed -i.bak "$expr" .env ) || rc=$?
+  chmod 600 .env 2>/dev/null || warn "could not tighten .env to mode 600; check it manually"
+  return "$rc"
+}
+
+# fail_if_placeholder_password refuses the example password in .env. A manual
+# "cp .env.example .env" used to leave it in place; compose only checks that the
+# variable is non-empty.
+fail_if_placeholder_password(){
+  [ -f .env ] || return 0
+  # Reject only the known empty/example values, never an operator's real password.
+  if grep -Eq "^POSTGRES_PASSWORD=([[:space:]]*|change-me-please|\"change-me-please\"|\"\"|'')[[:space:]]*$" .env; then
+    die "POSTGRES_PASSWORD in .env is empty or still the example value; set a real password (e.g. openssl rand -base64 24) and rerun"
+  fi
 }
 
 # stamp_version records the commit the image or binary is built from. Without it
@@ -50,7 +75,7 @@ stamp_version(){
 normalize_env(){
   [ -f .env ] || return 0
   grep -q $'\r' .env 2>/dev/null || return 0
-  sed -i.bak 's/\r$//' .env && rm -f .env.bak
+  sed_env 's/\r$//'
   ok ".env converted from CRLF to LF"
 }
 
@@ -359,17 +384,20 @@ install_docker(){
   ensure_docker_engine
   normalize_env
   if [ ! -f .env ]; then
-    cp .env.example .env 2>/dev/null || true
+    (umask 077; cp .env.example .env 2>/dev/null || true)
+    chmod 600 .env 2>/dev/null || warn "could not tighten .env to mode 600; check it manually"
     local pw key
     pw="$(ask 'Postgres password (press Enter to generate randomly)' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY (may be empty, configure later in the UI)' '')"
-    sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(sed_repl "$pw")|" .env
-    sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=$(sed_repl "$key")|" .env
-    rm -f .env.bak
+    sed_env "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(sed_repl "$pw")|"
+    sed_env "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=$(sed_repl "$key")|"
     normalize_env
+    fail_if_placeholder_password
     ok ".env generated (POSTGRES_PASSWORD set)"
   else
     info "reusing existing .env"
+    chmod 600 .env 2>/dev/null || warn "could not tighten .env to mode 600; check it manually"
+    fail_if_placeholder_password
   fi
   stamp_version
   ensure_runner_token

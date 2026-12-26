@@ -5,7 +5,7 @@
 Docker (recommended):
 
 ```bash
-cp .env.example .env          # set POSTGRES_PASSWORD and ARTEX_RUNNER_TOKEN; optionally an LLM key
+cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24) and ARTEX_RUNNER_TOKEN (openssl rand -hex 32); optionally an LLM key
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d
@@ -155,3 +155,36 @@ What the script does:
 4. Invalidates all existing JWT sessions (both by replacing `jwt.key` and by
    incrementing `auth.password_version`). Restart ARTEX immediately afterwards so
    the running server loads the new keys.
+
+## Container security profile and resource limits
+
+`docker-compose.yml` and `docker-compose.ghcr.yml` run the three long-lived
+services with the same hardening intent as the Helm chart:
+
+- **Panel (`artex`)** — starts as root (`user: "0:0"`) only to drop each agent
+  process to the unprivileged executor uid; `read_only: true` with a `/tmp`
+  tmpfs; `cap_drop: [ALL]` plus `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID,
+  KILL`; `no-new-privileges`. Writable state lives only in the `./data`,
+  `./keys` and `./skills` mounts and `/tmp`. If a new release needs another
+  writable path, add a tmpfs or volume and document it here rather than
+  dropping `read_only`.
+- **Runner (`artex-runner`)** — `cap_drop: [ALL]`, `cap_add: [CHOWN]`,
+  `no-new-privileges`, attached only to the internal `runner-net`. These
+  reduce the runner's own attack surface; they do **not** isolate the Docker
+  socket it holds (SEC-01 — run ARTEX in a separate VM, see
+  `docs/hardening/DOCKER_SOCKET_ISOLATION.md`).
+- **Postgres** — `max_wal_size` defaults to `1GB` (was a hard-coded `4GB`).
+
+Resource caps are configurable in `.env`:
+
+| Variable | Default | Service |
+|---|---|---|
+| `ARTEX_PANEL_MEM_LIMIT` / `ARTEX_PANEL_CPUS` / `ARTEX_PANEL_PIDS_LIMIT` | `3g` / `2.0` / `1024` | panel |
+| `ARTEX_POSTGRES_MEM_LIMIT` / `ARTEX_POSTGRES_CPUS` / `ARTEX_POSTGRES_PIDS_LIMIT` | `1g` / `1.0` / `256` | postgres |
+| `ARTEX_POSTGRES_MAX_WAL_SIZE` | `1GB` | postgres |
+| `ARTEX_RUNNER_MEM_LIMIT` / `ARTEX_RUNNER_CPUS` / `ARTEX_RUNNER_PIDS_LIMIT` | `512m` / `0.5` / `256` | runner |
+
+The panel and runner caps are separate from each task's worker container
+(`ARTEX_WORKER_MEMORY_MIB`, default 2 GiB). Watch actual usage with
+`docker stats --no-stream` and raise the caps on larger machines if tasks or
+the database hit them.

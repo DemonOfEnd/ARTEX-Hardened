@@ -210,13 +210,16 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
     run_step "shellcheck" shellcheck -S warning \
       install.sh update.sh start.sh build.sh scripts/backup.sh scripts/test-backup-env.sh \
       scripts/check-migration-overlap.sh scripts/rotate-secrets.sh \
-      scripts/test-rotate-secrets.sh scripts/verify.sh \
+      scripts/test-rotate-secrets.sh scripts/rotate-runner-token.sh \
+      scripts/test-rotate-runner-token.sh scripts/verify.sh \
       wordlists/fetch-seclists.sh \
       reset-password.sh scripts/test-reset-password.sh scripts/extract-changelog-section.sh \
       scripts/test-extract-changelog-section.sh .github/scripts/bot.sh \
       scripts/test-bot-context.sh scripts/test-bot-mention.sh \
       scripts/test-docker-sock.sh scripts/test-verify.sh \
-      scripts/test-build-packaging.sh scripts/test-runner-token.sh
+      scripts/test-build-packaging.sh scripts/test-runner-token.sh \
+      scripts/test-hardening-stage1.sh scripts/test-hardening-stage2.sh \
+      scripts/artex-vm.sh scripts/test-sec01-vm.sh
   else
     printf 'note: shellcheck is not installed; skipping the shellcheck step\n'
   fi
@@ -228,8 +231,12 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
   run_step "bot mention tests" bash scripts/test-bot-mention.sh
   run_step "docker socket tests" bash scripts/test-docker-sock.sh
   run_step "runner token tests" bash scripts/test-runner-token.sh
+  run_step "hardening stage1 tests" bash scripts/test-hardening-stage1.sh
+  run_step "hardening stage2 compose profile tests" bash scripts/test-hardening-stage2.sh
+  run_step "sec01 vm isolation tests" bash scripts/test-sec01-vm.sh
   run_step "build packaging tests" bash scripts/test-build-packaging.sh
   run_step "rotate secrets tests" bash scripts/test-rotate-secrets.sh
+  run_step "rotate runner token tests" bash scripts/test-rotate-runner-token.sh
   run_step "reset password tests" bash scripts/test-reset-password.sh
   run_step "backup env tests" bash scripts/test-backup-env.sh
   run_step "verification script tests" bash scripts/test-verify.sh

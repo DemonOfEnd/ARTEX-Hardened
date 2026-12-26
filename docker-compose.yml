@@ -22,15 +22,21 @@ services:
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
     volumes:
       - pgdata:/var/lib/postgresql/data
+    # Resource caps (SEC-06): defaults mirror the Helm chart's postgres sizing
+    # minus headroom for the 6 GiB Lima VM, and are overridable in .env.
+    pids_limit: ${ARTEX_POSTGRES_PIDS_LIMIT:-256}
+    mem_limit: ${ARTEX_POSTGRES_MEM_LIMIT:-1g}
+    cpus: ${ARTEX_POSTGRES_CPUS:-1.0}
     # Smooth background checkpoints under sustained traffic capture: a longer
     # interval, a larger WAL, paced writes and compressed WAL pages keep disk
-    # write bursts from stalling query handling.
+    # write bursts from stalling query handling. The WAL cap used to be a hard
+    # 4GB; it defaults to 1GB now and stays tunable (SEC-06).
     command:
       - postgres
       - -c
       - checkpoint_timeout=15min
       - -c
-      - max_wal_size=4GB
+      - max_wal_size=${ARTEX_POSTGRES_MAX_WAL_SIZE:-1GB}
       - -c
       - checkpoint_completion_target=0.9
       - -c
@@ -55,10 +61,34 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     image: artex:local
+    # Same profile as the Helm chart's panel pod (deploy/helm/artex/templates/panel.yaml):
+    # the panel starts as root because it drops every agent process to the
+    # unprivileged executor (-exec-uid 10001), so it keeps only the capabilities
+    # that drop and its run directories need, and cannot write its rootfs outside
+    # the mounted data/keys/skills volumes and /tmp. SEC-05.
+    user: "0:0"
     # Agent processes run as an unprivileged executor (-exec-uid): no setuid program
     # or file capability may raise them back to root.
     security_opt:
       - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    # Resource caps (SEC-06); defaults match the Helm chart's panel limits
+    # (2 CPU / 4 GiB) lowered to 3 GiB so the 6 GiB Lima VM keeps headroom for
+    # postgres, the runner and a worker. Override in .env.
+    pids_limit: ${ARTEX_PANEL_PIDS_LIMIT:-1024}
+    mem_limit: ${ARTEX_PANEL_MEM_LIMIT:-3g}
+    cpus: ${ARTEX_PANEL_CPUS:-2.0}
     depends_on:
       postgres:
         condition: service_healthy
@@ -181,6 +211,19 @@ services:
       - ALL
     cap_add:
       - CHOWN
+    # The runner only writes under the two mounted data directories; a
+    # read-only rootfs with /tmp on tmpfs shrinks what a compromised runner
+    # could tamper with in its own image. It does NOT isolate the Docker
+    # socket it holds: that still requires a separate VM (SEC-01).
+    read_only: true
+    tmpfs:
+      - /tmp
+    # Resource caps (SEC-06) from the Helm chart's runner sizing (0.5 CPU /
+    # 512 MiB). They limit a runaway runner process, not a compromised runner
+    # with the Docker socket (SEC-01). Override in .env.
+    pids_limit: ${ARTEX_RUNNER_PIDS_LIMIT:-256}
+    mem_limit: ${ARTEX_RUNNER_MEM_LIMIT:-512m}
+    cpus: ${ARTEX_RUNNER_CPUS:-0.5}
     networks:
       - runner-net
     volumes:
@@ -243,7 +286,7 @@ services:
       ARTEX_CAPTURE_UPSTREAM: ${ARTEX_CAPTURE_UPSTREAM-artex:8788}
       ARTEX_CAPTURE_NET: ${ARTEX_CAPTURE_NET:-capture-net}
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer $$ARTEX_RUNNER_TOKEN\" http://127.0.0.1:8789/v1/health"]
+      test: ["CMD-SHELL", "printf 'Authorization: Bearer %s\\n' \"$$ARTEX_RUNNER_TOKEN\" | curl -fsS -H @- http://127.0.0.1:8789/v1/health"]
       interval: 5s
       timeout: 3s
       retries: 10

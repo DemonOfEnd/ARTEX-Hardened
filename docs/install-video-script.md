@@ -34,8 +34,8 @@ script in the same pull request.
 git clone https://github.com/BaaRai/ARTEX.git
 cd ARTEX
 cp .env.example .env
-# edit .env: POSTGRES_PASSWORD=change-me-please, and after ARTEX_RUNNER_TOKEN= paste what
-# `openssl rand -hex 32` prints in a shell (Compose runs no command it finds in .env)
+# edit .env: set POSTGRES_PASSWORD to what `openssl rand -base64 24` prints, and after
+# ARTEX_RUNNER_TOKEN= paste what `openssl rand -hex 32` prints (Compose runs no command it finds in .env)
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d

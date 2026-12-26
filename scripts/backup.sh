@@ -15,6 +15,9 @@
 #   gunzip -c backups/artex-db-<ts>.sql.gz | docker compose exec -T postgres \
 #     sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 set -euo pipefail
+# Dumps and data archives contain credentials, sessions and task data. Keep every
+# file this script creates private even when the caller's umask is 022.
+umask 077
 cd "$(dirname "$0")/.."
 
 usage() { sed -n '2,16p' "$0" | sed -E 's/^# ?//'; }
@@ -445,6 +448,7 @@ fi
 PGDATABASE_NAME="${PGDATABASE_NAME:-artex}"
 
 mkdir -p "$OUTPUT_DIR"
+chmod 700 "$OUTPUT_DIR" 2>/dev/null || echo "warning: could not set mode 700 on $OUTPUT_DIR" >&2
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 if [ -e "$DB_OUT" ]; then
@@ -475,6 +479,7 @@ if ! "${COMPOSE_CMD[@]}" exec -T postgres pg_dump -U "$PGUSER_NAME" "$PGDATABASE
   exit 1
 fi
 gzip -t "$DB_OUT"
+chmod 600 "$DB_OUT" 2>/dev/null || echo "warning: could not set mode 600 on $DB_OUT" >&2
 echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 
 if [ "$WITH_DATA" -eq 1 ]; then
@@ -495,6 +500,7 @@ if [ "$WITH_DATA" -eq 1 ]; then
     exit 1
   fi
   rm -f "$OUTPUT_DIR/.tar.err"
+  chmod 600 "$DATA_OUT" 2>/dev/null || echo "warning: could not set mode 600 on $DATA_OUT" >&2
   echo "wrote $DATA_OUT ($(du -h "$DATA_OUT" | cut -f1))"
 fi
 
