@@ -3,8 +3,8 @@
 - Репозиторий: `https://github.com/DemonOfEnd/ARTEX-Hardened`
 - Исходная ревизия: `fbcf8cb44da71d3f8746ddcc95188c3c02a7ab2b` (`main`, 2026-12-25)
 - Рабочая копия: `/Users/artyemkafafi/Documents/artex-hardened-audit/repo`
-- Дата обновления: 2026-12-26
-- Текущая фаза: **1 + 1b + этап 2 — локальные исправления (R1–R4), вариант A для SEC-01 (`scripts/artex-vm.sh`) и compose-профиль/лимиты/гигиена runner (R5, R6, R7.1, R7.3), проверенные на реальной одноразовой Lima VM 2026-12-26 (`PASS (config/runtime, limited)`) и синтетическими тестами**
+- Дата обновления: 2026-12-27
+- Текущая фаза: **1 + 1b + этап 2 + фаза 3 — Zero-Configuration Secure Bootstrap (`./artex start`): единая команда, авто-генерация секретов внутри VM, идемпотентность, readiness, mock/unit/real-VM проверки**
 - Окружение владельца: macOS Intel x86_64, Docker Desktop, 4 ядра / 4 потока, 16 GB RAM
 - Итоговый статус: **READY FOR INDEPENDENT SECURITY REVIEW** (не «ARTEX безопасен»)
 
@@ -42,6 +42,7 @@
 | 1 | Быстрые исправления скриптов/конфигурации | R1–R4 | SEC-02, 03, 08, 12 (+ чек-лист) | низкий | **Реализован в фазе 1**; проверки — `FIX_VERIFICATION.md`; end-to-end/стенд — UNVERIFIED |
 | 1b | Вариант A для SEC-01: отдельная Lima VM только для ARTEX | `scripts/artex-vm.sh` + `scripts/test-sec01-vm.sh` | SEC-01 (снижение риска, не устранение) | средний (новая VM, не на хосте) | **Реализован и проверен на реальной одноразовой VM**: `create`/`install`/`verify` 7/7 PASS + базовые канарейки (`PASS (runtime, limited)`); stub-тесты 83/83 PASS; 3 дефекта найдены и исправлены; полный раздел 5 и независимое ревью — впереди |
 | 2 | Укрепление compose-профиля | R5–R8 | SEC-01, 05, 06, 13 | средний (нужен стенд) | **Частично реализован (фаза 2):** R5 (профиль панели), R6 (лимиты), R7.1 (read_only runner), R7.3 (ротация `ARTEX_RUNNER_TOKEN`) — `PASS (config/runtime, limited)` на Lima VM; R8 и R7.2 (вариант A — сделан в 1b) — см. ниже; SEC-01 открыт |
+| 2.5 (фаза 3) | Zero-Configuration Secure Bootstrap | `./artex` + `scripts/artex-bootstrap.sh` + `scripts/artex-doctor-guest.sh` + `scripts/lib/artex-*` | SEC-01 (эргономика/дефолт варианта A), SEC-02/03 (сохранение гигиены секретов) | средний | **Реализован**: единая команда `./artex start`, авто-секреты только внутри VM, идемпотентность, readiness с хоста, тесты unit/mock/real-VM; отчёт — `FIX_VERIFICATION.md`, раздел 9 |
 | 3 | Цепочка поставки и обновления | R9–R12 | SEC-04, 07, 09, 11 | средний | Запланирован; **не начинался** |
 | 4 | Код приложения и опциональные улучшения | R13–R15 | SEC-10, 14, 15, 16 | средний/высокий для CSP | Запланирован; **не начинался** |
 

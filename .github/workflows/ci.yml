@@ -325,7 +325,7 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh build.sh scripts/backup.sh scripts/test-backup-env.sh scripts/check-migration-overlap.sh scripts/rotate-secrets.sh scripts/test-rotate-secrets.sh scripts/rotate-runner-token.sh scripts/test-rotate-runner-token.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-bot-mention.sh scripts/test-start-sh.sh scripts/test-docker-sock.sh scripts/test-runner-token.sh scripts/test-verify.sh scripts/test-build-packaging.sh scripts/test-hardening-stage1.sh scripts/test-hardening-stage2.sh scripts/artex-vm.sh scripts/test-sec01-vm.sh deploy/helm/test/check.sh deploy/helm/test/e2e-k3d.sh scripts/test-reset-password.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh build.sh scripts/backup.sh scripts/test-backup-env.sh scripts/check-migration-overlap.sh scripts/rotate-secrets.sh scripts/test-rotate-secrets.sh scripts/rotate-runner-token.sh scripts/test-rotate-runner-token.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-bot-mention.sh scripts/test-start-sh.sh scripts/test-docker-sock.sh scripts/test-runner-token.sh scripts/test-verify.sh scripts/test-build-packaging.sh scripts/test-hardening-stage1.sh scripts/test-hardening-stage2.sh scripts/artex-vm.sh scripts/test-sec01-vm.sh deploy/helm/test/check.sh deploy/helm/test/e2e-k3d.sh scripts/test-reset-password.sh artex scripts/artex-bootstrap.sh scripts/artex-doctor-guest.sh scripts/lib/artex-common.sh scripts/lib/artex-secrets.sh scripts/test-phase3-secrets.sh scripts/test-phase3-bootstrap.sh scripts/test-phase3-cli.sh scripts/test-phase3-vm.sh
       - run: bash scripts/test-verify.sh
       - run: bash scripts/test-backup-env.sh
       - run: bash scripts/test-rotate-secrets.sh
@@ -340,6 +340,12 @@ jobs:
       - run: bash scripts/test-hardening-stage1.sh
       - run: bash scripts/test-hardening-stage2.sh
       - run: bash scripts/test-sec01-vm.sh
+      - run: bash scripts/test-phase3-secrets.sh
+      - run: bash scripts/test-phase3-bootstrap.sh
+      - run: bash scripts/test-phase3-cli.sh
+      # Real-VM end-to-end test is opt-in (ARTEX_E2E_VM=1) and is not run in
+      # CI; the script prints SKIPPED and exits 0 here.
+      - run: bash scripts/test-phase3-vm.sh
       # The triage bot's repository summary must expose every top-level
       # directory; a truncated file list once made it deny that docs/ and
       # scripts/benchmark/ exist.

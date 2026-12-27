@@ -33,8 +33,8 @@ Thumbs.db
 # claude code local state
 .claude/
 
-# binaries built at the repository root
-/artex
+# local builds created by install.sh/update.sh/start.sh (./artex is the launcher)
+/bin/
 /artex-exec-wrap
 # intermediate artifacts left next to the executable by one-click update (staging file / backup / failed version / upgrade marker)
 /artex.new

@@ -1,6 +1,6 @@
-# ARTEX-Hardened — фактические результаты исправлений (фазы 1, 1b, 2)
+# ARTEX-Hardened — фактические результаты исправлений (фазы 1, 1b, 2, 3)
 
-- Дата: 2026-12-25.
+- Дата: 2026-12-25 (фазы 1, 1b, 2); 2026-12-27 (фаза 3).
 - Исходная ревизия: `fbcf8cb44da71d3f8746ddcc95188c3c02a7ab2b` (`main`), отдельная рабочая копия `/Users/artyemkafafi/Documents/artex-hardened-audit/repo`.
 - Окружение проверок: macOS Intel x86_64; `bash` 3.2.57; `curl` 8.7.1; Docker CLI 29.10.1, Docker Compose v5.8.1; Go 1.27.4; Python 3. Контейнеры **не собирались и не запускались**; использованы только временные каталоги, заглушки `docker`/`psql`, локальный loopback-сервер (`127.0.0.1:8789`) и фиктивные значения.
 - Статусы: `PASS (script/config)` подтверждает только выполненную локальную проверку скрипта/конфигурации; `UNVERIFIED` означает, что проверка не выполнялась или невозможна без стенда/контейнеров. Термины — по `VERIFICATION_PLAN.md`, раздел 0.1.
@@ -409,3 +409,227 @@ $ bash scripts/test-rotate-runner-token.sh
 ## 8. Итог фаз 1, 1b, 2
 
 Исправлены в коде/конфигурации: SEC-02, SEC-03, SEC-08, SEC-12 (с указанными ограничениями проверки), **SEC-05 и SEC-06** (профиль панели и лимиты ресурсов; проверены `docker compose config` и запуском на одноразовой Lima VM — `PASS (config/runtime, limited)`; функциональный smoke панели/нагрузка — UNVERIFIED). Для SEC-01: вариант A (`scripts/artex-vm.sh` + `scripts/test-sec01-vm.sh`, 83/83 синтетических проверок) реализован и проверен на реальной одноразовой Lima VM: `create`/`install`/`verify` PASS + базовые канарейки (`PASS (runtime, limited)`); дополнительно выполнены R7.1 (`read_only`+`tmpfs` runner) и R7.3 (`scripts/rotate-runner-token.sh`, 8/8), проверенные в VM. **SEC-01 остаётся открытым до независимого ревью и полной проверки раздела 5** (worker/egress smoke, LAN-сеть, гипервизор, цепочка поставки). Остаются открытыми: SEC-01, SEC-04, SEC-07, SEC-09, SEC-10, SEC-11, SEC-13, SEC-14, SEC-15, SEC-16. Статус: **READY FOR INDEPENDENT SECURITY REVIEW** (после независимой проверки; до этого ARTEX не объявляется безопасным).
+
+## 9. Этап 3 (Phase 3) — Zero-Configuration Secure Bootstrap (`./artex start`)
+
+- Дата: 2026-12-27.
+- Статус: **PHASE 3 IMPLEMENTED — READY FOR INDEPENDENT REVIEW**; SEC-01 остаётся открытым.
+- Цель: одна команда `./artex start` для чистой установки и повторного запуска без ручного
+  `.env`, без стандартных паролей, без отключения аутентификации PostgreSQL, без ослабления
+  R1–R7 и без тяжёлых зависимостей на хосте (только bash 3.2 + стандартные утилиты + Lima).
+
+### 9.1. Что изменено
+
+Новые файлы:
+
+- `artex` — корневой host CLI (`start`, `stop`, `restart`, `update`, `status`, `doctor`, `logs`,
+  `backup`, `help`; флаги `--verbose`, `--no-color`). Всегда работает через Lima VM (вариант A,
+  `scripts/artex-vm.sh`); на хосте не создаёт и не читает `.env`, не запускает Docker.
+- `scripts/lib/artex-common.sh` — bash 3.2-совместимые helper'ы: `stat`-режимы, SHA-256
+  (sha256sum/shasum/openssl), CPU/RAM/диск, `shq`, атомарный `mkdir`-lock с pid и stale-detection.
+- `scripts/lib/artex-secrets.sh` — генерация/сохранение секретов и `.env`: 32 случайных байта
+  (`openssl rand -hex 32` / `python3 secrets.token_hex(32)` / `/dev/urandom`+`od`) в 64 hex;
+  запись только в `.env` 0600 внутри VM (scratch-каталог 0700, `mktemp`+`chmod 600`+`mv`);
+  отказ на symlink `.env`/`.env.example`, дубли ключей, placeholder-пароль при существующем
+  volume БД, невозможность/непроверяемость 0600; существующие валидные секреты сохраняются;
+  `.env.example` и несекретные `ARTEX_VERSION`/`ARTEX_REVISION` обновляются отдельно.
+- `scripts/artex-bootstrap.sh` — гостевой bootstrap с протоколом
+  `ARTEX_STAGE|OK|<stage>|<detail>`, `ARTEX_FAIL|<stage>|<msg>|<recovery>`, `ARTEX_WARN|<msg>`:
+  проверка ОС/зависимостей/ресурсов/Docker/Compose/buildx/curl, guard от host-монтирований,
+  секреты, fingerprint сборки (`~/.artex/build.hash`, 0600, пишется только после успешной
+  сборки; при совпадении и наличии всех 4 образов сборка пропускается), compose build/up или
+  restart, ожидание healthy/running и внутреннего `/api/ready`.
+- `scripts/artex-doctor-guest.sh` — гостевой `doctor` (`ARTEX_CHECK|STATUS|LABEL|DETAIL|RECOVERY`):
+  Docker/Compose/buildx, `.env` 0600, секреты заданы (без печати значений), 4 образа, статусы
+  сервисов, `/api/ready`, диск VM, lock-файлы.
+- `scripts/test-phase3-secrets.sh` — unit-тесты секретов (70 проверок).
+- `scripts/test-phase3-bootstrap.sh` — mock-тесты bootstrap с заглушками `docker`/`curl`/
+  `findmnt`/`uname` (101 проверка): clean install, идемпотентность, сохранение секретов/БД,
+  build skip/rebuild, ошибки build/up/readiness, отсутствие Docker, недоступный Docker,
+  host mount, некорректный `COMPOSE_PROJECT_NAME`, дубли в `.env`, существующая БД без `.env`
+  или с placeholder-паролем, отказ `chmod 0600`, lock busy/stale, human-mode, отсутствие утечек
+  секретов в stdout/stderr/логах/argv.
+- `scripts/test-phase3-cli.sh` — mock-тесты host CLI с заглушками `limactl`/`curl`/`lsof`/
+  `uname`/`sw_vers`/`sysctl`/`git`/`nproc`/`brew` (245 проверок): help/usage/валидация,
+  preflight (ОС, архитектура, CPU, RAM, диск, старая macOS, отсутствие Lima и consent-prompt
+  на PTY), порты (чужой процесс, non-loopback, limactl на stopped VM, появление non-loopback
+  после старта), fresh/stopped VM, relay `ARTEX_FAIL`/`ARTEX_WARN`, unstructured crash,
+  host readiness, параллельный `start` и stale-lock, `restart`/`update`/`stop`/`status`/
+  `logs`/`backup`/`doctor`, `--verbose`/`--no-color`, инварианты секретов и прав.
+- `scripts/test-phase3-vm.sh` — real-VM E2E (opt-in `ARTEX_E2E_VM=1`, одноразовая VM
+  `ARTEX_E2E_VM_NAME`, по умолчанию `artex-e2e`, автоматически уничтожается; отказывается
+  работать с `artex-vm` и при занятом порте 8787); в CI не запускается и печатает `SKIPPED`.
+
+Изменённые файлы:
+
+- `scripts/artex-vm.sh` — `copy` дополнительно исключает `bin` и `.env.*` (кроме `.env.example`);
+  сохраняет mtime при копировании и не использует `tar -xmf`, чтобы fingerprint сборки не менялся
+  от повторного `copy`;
+- `install.sh`, `update.sh`, `start.sh` — локальная сборка/запуск используют `bin/artex`
+  (конфликт имени корневого launcher'а `artex`); `ARTEX_BIN`/`./bin/artex`/`./artex`;
+- `.gitignore` (`/artex` → `/bin/`), `.dockerignore` (`/bin`), `scripts/verify.sh` и
+  `.github/workflows/ci.yml` — новые файлы в shellcheck и шаги тестов Phase 3 (real-VM шаг
+  печатает SKIPPED);
+- `README.md` — quickstart в две команды (`git clone https://github.com/DemonOfEnd/ARTEX-Hardened.git`;
+  `cd ARTEX-Hardened && ./artex start`), команды, требования, секреты, восстановление; ручные
+  установки перенесены в `Advanced Configuration`;
+- `docs/OPS.md` — `./artex start` как основной путь, ручной Docker — advanced, backup/restore
+  внутри VM;
+- `docs/hardening/DOCKER_SOCKET_ISOLATION.md`, `docs/hardening/MASTER_PLAN.md` — Phase 3 как
+  путь по умолчанию к варианту A; SEC-01 не закрывается.
+
+### 9.2. Как обеспечены требования
+
+- **Секреты:** генерируются только при первой инициализации (или если место пустое/небезопасное
+  для Runner Token), 32 случайных байта до кодирования, только внутри VM, файл `.env` 0600;
+  на хосте `.env` не создаётся; значения не печатаются, не передаются в argv или compose
+  environment wrapper'а (`env -u POSTGRES_PASSWORD -u ARTEX_RUNNER_TOKEN ... docker compose` —
+  единственный источник `.env`); при невозможности выставить/проверить 0600 bootstrap падает;
+  существующий `.env`/`pgdata` сохраняются, при существующей БД без валидного пароля bootstrap
+  отказывается генерировать новый пароль; аутентификация PostgreSQL не отключалась.
+- **Идемпотентность:** повторный `./artex start` не перегенерирует секреты, не удаляет тома/БД,
+  не пересоздаёт VM; сборка пропускается при совпадении fingerprint и наличии 4 образов;
+  `stop` останавливает сервисы и VM, сохраняя данные; `restart`/`update` не трогают секреты и
+  тома; успех сообщается только после `/api/ready`, проверенного с хоста.
+- **Блокировки:** host lock `${XDG_STATE_HOME:-~/.local/state}/artex/<vm>.lock` и гостевой
+  `~/.artex/bootstrap.lock` (атомарный `mkdir`, pid, stale-detection, таймаут); параллельный
+  `start` получает понятную ошибку и не запускает второй bootstrap.
+- **Ошибки/UX:** прогресс `[OK] System requirements` … `[OK] Application readiness`;
+  финальная строка `ARTEX is ready. http://127.0.0.1:8787`; ошибки `[FAIL] <stage>: <msg>` +
+  `stage:` + `recovery:`; Docker/build/sync вывод скрыт без `--verbose`; `--no-color`.
+- **Безопасность хоста:** готовый CLI bash 3.2; на хосте только стандартные утилиты + Lima;
+  единственная устанавливаемая зависимость (Lima через Homebrew) — только по явному `y` на
+  интерактивном TTY; non-TTY завершается ошибкой с инструкцией; проверка, что 8787/8788 слушает
+  только loopback и только `limactl`; VM создаётся с `mounts: []`.
+
+### 9.3. Фактические результаты проверок
+
+| Проверка | Результат |
+|---|---|
+| `scripts/test-phase3-secrets.sh` (unit) | **70 passed, 0 failed** |
+| `scripts/test-phase3-bootstrap.sh` (mock `docker`/`curl`/`findmnt`/`uname`) | **101 passed, 0 failed** |
+| `scripts/test-phase3-cli.sh` (mock host tools, включая parallel/pty) | **245 passed, 0 failed, 0 skipped** |
+| `scripts/test-phase3-vm.sh` без `ARTEX_E2E_VM` (CI) | `SKIPPED`, exit 0 |
+| Реальная чистая VM `artex-e2e` (см. 9.4) | clean install подтверждён вручную (2 host-вызова из-за таймаута сборки); lifecycle-проверки 62/63, единственный FAIL — баг BSD grep в тесте, исправлен и перепроверен |
+| `scripts/test-hardening-stage1.sh` | 23 passed |
+| `scripts/test-hardening-stage2.sh` | 70 passed |
+| `scripts/test-sec01-vm.sh` | 83 passed |
+| `scripts/test-docker-sock.sh` | 47 passed |
+| `scripts/test-runner-token.sh` | 27 passed |
+| `scripts/test-rotate-runner-token.sh` | 8 passed |
+| `scripts/test-rotate-secrets.sh`, `test-backup-env.sh`, `test-verify.sh`, `test-start-sh.sh`, `test-build-packaging.sh`, `test-extract-changelog-section.sh`, `test-bot-mention.sh` | PASS (все) |
+| `shellcheck -S warning` по всему списку CI (включая все новые файлы) | **pass, 0 warnings** (локально shellcheck 0.10.0) |
+| `bash -n` всех новых/изменённых shell-скриптов | pass |
+| `git diff --check` | pass |
+| `scripts/test-reset-password.sh` на macOS bash 3.2 | падает как и на исходном `HEAD` (unbound array; не относится к Phase 3) |
+| `scripts/verify.sh --go-only` (локально, Go 1.27.5, macOS) | gofmt: `traffic/wire.go` (файл не менялся с базовой ревизии); `traffic` тест `TestRecordWireExchangeRefusesBlobFailure`: FAIL. Go-код в Phase 3 не менялся; проверить по CI |
+
+### 9.4. Реальные проверки на Lima VM
+
+**Существующая VM `artex-vm` (Lima 2.3.2 `vz`, Ubuntu 24.04.5, Docker 29.1.3, Compose
+2.40.3, 3 CPU / 6 GiB / 30 GiB):**
+
+- `./artex start` (первый запуск после обновления кода): все 4 образа пересобраны (3m05s),
+  существующий `.env` сохранён (0600, секреты не перегенерированы; в `.env` добавлены
+  несекретные `ARTEX_VERSION`/`ARTEX_REVISION`), том `artex_pgdata` и маркерная строка
+  `phase3-kept` в PostgreSQL сохранены; итог `ARTEX is ready. http://127.0.0.1:8787`
+  (readiness проверен с хоста).
+- Повторный `./artex start`: `Container images (up to date (build skipped))`, `.env` побайтно
+  не изменился (`sha256` до/после совпал), маркер и том сохранены, 29s.
+- `./artex doctor`: `24 ok, 0 warning(s), 0 failure(s)`; проверены host/Lima/CPU/RAM/диск/порты
+  (только `limactl` на loopback), VM isolation, гостевые сервисы и `/api/ready` с хоста.
+- `./artex logs --tail 2 artex`, `./artex logs --build`: работают.
+- `./artex restart`: `compose restart`, сборка пропущена, готовность подтверждена с хоста.
+- `./artex backup`: создан `backups/artex-db-20261227T130621Z.sql.gz` (92K), ротация 14, 0600.
+- `./artex stop` → `status` (`VM: artex-vm (Stopped)`, `ARTEX: not running`) → `doctor`
+  (`[WARN] Isolated VM: VM artex-vm is not running (status: Stopped)`, `0 failure(s)`, rc=0).
+- `./artex start` после `stop`: VM запущена, `.env`/том/маркер сохранены, сборка пропущена,
+  готовность подтверждена с хоста.
+- Параллельный запуск: пока первый `./artex start` держал host lock, второй с
+  `ARTEX_LOCK_TIMEOUT=0` завершился `[FAIL] Bootstrap lock: ...` (rc=1) без запуска второго
+  bootstrap; первый завершился успешно, lock освобождён.
+- `./artex update`: пересборка образов (27s, Docker cache) и пересоздание сервисов; `.env`
+  не изменился, маркер `phase3-kept` и том сохранены; `doctor` — `24 ok, 0 failure(s)`.
+- Найденные и исправленные в ходе реального прогона дефекты:
+  1. гонка при получении кода выхода гостевого bootstrap/doctor через process substitution
+     (иногда код пустой) — исправлено явным маркером `ARTEX_EXIT`/`ARTEX_DOCTOR_RC` в потоке;
+  2. fingerprint сборки менялся после каждого `copy`, потому что гостевой `tar -xmf` сбрасывал
+     mtime файлов, а tar-поток включает mtime → `./artex start` каждый раз пересобирал образы;
+     исправлено сохранением mtime при `copy` (без `-m`), после чего повторный `start` стабильно
+     пропускает сборку. (Fingerprint по-прежнему меняется при реальном изменении файлов
+     checkout — это безопасное направление: лишняя пересборка вместо устаревших образов.)
+
+**Чистая установка на одноразовой VM (real E2E, `scripts/test-phase3-vm.sh`):**
+
+- Одноразовая VM `artex-e2e` (Lima 2.3.2 `vz`, Ubuntu 24.04, 3 CPU / 6 GiB / 30 GiB), изолированные
+  `XDG_STATE_HOME`/`XDG_CONFIG_HOME`, `NO_COLOR=1`, запуск с `--verbose`:
+  - первый `./artex start` на «холодной» VM дошёл до `[OK] Secrets (generated in .env (mode 0600;
+    secrets never printed))` и приступил к сборке образов. Сборка `artex:local` (7.5 GB; внутри
+    `bbot -y --install-all-deps`) на этой VM заняла около двух часов и превысила 3600-секундный
+    таймаут моей оболочки: harness убил host-процесс, но гостевой `docker compose build` в VM
+    продолжился и собрал все 4 образа (`artex:local` 7.51 GB, `artex-runner:local` 146 MB,
+    `artex-worker:local` 701 MB, `artex-egress-proxy:local` 137 MB). Осиротевший гостевой
+    bootstrap (от убитой SSH-сессии) удерживал гостевой lock и был заблокирован на записи
+    build-вывода в мёртвый канал; он был завершён вручную (только на этой одноразовой VM).
+  - следующий `./artex start` обнаружил stale-lock, сохранил ранее сгенерированный `.env` 0600
+    (`[OK] Secrets (existing .env preserved (mode 0600; secrets not regenerated))`), выполнил
+    сборку из кэша (`[OK] Container images (built from this checkout (4 images))`), поднял
+    сервисы и дошёл до `[OK] Application readiness (http://127.0.0.1:8787/api/ready -> ready
+    (verified from host))` и `ARTEX is ready. http://127.0.0.1:8787` (4 минуты). Т.е. чистая
+    установка на новой VM выполнена и подтверждена, но одним непрерывным вызовом
+    `scripts/test-phase3-vm.sh` она не прогонялась из-за описанного таймаута сборки.
+  - `scripts/test-phase3-vm.sh` отказывается переиспользовать существующую VM, поэтому
+    оставшиеся lifecycle-проверки были прогнаны на этой же чистой VM временным «resume»-вариантом
+    скрипта (не входит в репозиторий) через реальный host CLI: **62 passed, 1 failed**. Провал —
+    баг переносимости самого теста: `grep -v` с BRE-альтернацией `\|` не работает в macOS BSD
+    grep и не отфильтровал строку `limactl 127.0.0.1:8787`. Исправлено на `grep -vE`
+    (`scripts/test-phase3-vm.sh`), исправленная проверка вручную подтверждена на реальном
+    listener'е (`limactl 127.0.0.1:8787`).
+  - Пройденные проверки на чистой VM: `.env` 0600, оба секрета 64 hex и различны, нет host-mounts,
+    Lima-конфиг `mounts: []`, наличие тома `pgdata`, маркерная строка в БД; повторный `start`
+    (секреты сохранены, `.env` побайтно не изменён, сборка пропущена, маркер жив); `status`
+    (контейнеры + readiness с хоста), `doctor` (изоляция, сервисы healthy, readiness, 0 failure);
+    `logs --tail 10 artex`, `logs --build`; `restart` (compose restart, без сборки, маркер жив);
+    `backup` (дамп `0600` в VM); `stop` (VM Stopped, не удалена) → `start` (секреты/том/маркер
+    сохранены, readiness с хоста); `update` (пересборка 4 образов + recreate, `.env`/том/маркер
+    сохранены); `doctor` после `update`; гигиена секретов (host `.env` отсутствует, в host-выводе
+    и state-логах нет ни пароля, ни токена, host-state не содержит `.env`).
+  - Наблюдение/остаточный риск: первый холодный build на новой VM очень долгий (≈2 ч на Intel VM
+    с холодным кэшем; сеть + `bbot -y --install-all-deps`); без `--verbose` стадия `Container
+    images` не показывает прогресс до завершения. При убийстве host-процесса во время сборки
+    гостевой bootstrap может продолжать работу и удерживать lock до завершения; следующий
+    `./artex start` ждёт освобождения lock (до `ARTEX_LOCK_TIMEOUT`, по умолчанию 600 с) и затем
+    продолжает. Это безопасно (два bootstrap одновременно не идут), но прерывание лучше делать
+    штатно (Ctrl-C/дождаться завершения).
+
+### 9.5. Остаточные риски и UNVERIFIED
+
+- **SEC-01 остаётся открытым.** Phase 3 автоматизирует и делает путём по умолчанию вариант A
+  (Lima VM без host-mounts, свой Docker), но не доказывает устранение риска: устойчивость
+  гипервизора, доступность LAN-сервисов macOS из VM, цепочка поставки cloud-образа Ubuntu и
+  пакетов Docker, а также полный worker/egress smoke — по-прежнему вне проверенного объёма.
+- **Чистая установка / E2E:** выполнена на реальной одноразовой VM `artex-e2e` (см. 9.4), но
+  `scripts/test-phase3-vm.sh` одним непрерывным вызовом от начала до конца не прогонялся
+  (первый холодный build ≈2 ч превысил таймаут harness). После исправления BSD-grep бага в тесте
+  полный однократный прогон `ARTEX_E2E_VM=1 ./scripts/test-phase3-vm.sh` на новой VM —
+  **UNVERIFIED** (требует ~2 ч и ~30 GiB).
+- **Linux-хост (реальный KVM/QEMU) и macOS arm64 / QEMU-режим:** не проверялись на реальном
+  железе; покрыты mock-тестами (Linux-совместимые команды, stub `uname`/`sysctl`/`nproc`/`sw_vers`).
+  CI выполняет unit/mock-тесты на `ubuntu-latest`, но не поднимает Lima VM.
+- **Установка Lima через Homebrew:** интерактивный consent проверен на PTY с заглушкой `brew`
+  (реальный `brew install lima` не запускался; Lima уже установлена на хосте).
+- **Реальные секреты владельца:** не читались и не использовались; на существующей VM
+  использовались только уже созданные синтетические секреты этой VM; на одноразовой VM —
+  сгенерированные bootstrap'ом. В отчёт значения не копировались.
+- **Остаточные UNVERIFIED предыдущих этапов** (worker/egress smoke, функциональный smoke панели
+  под `read_only`+caps, memory-hog в панели/postgres, длительная нагрузка postgres с WAL 1GB,
+  GHCR pull/запуск, LAN-сервисы macOS, гипервизор, цепочка поставки) сохраняются.
+- **`scripts/verify.sh --go-only`:** локально падают `gofmt` на `traffic/wire.go` и тест
+  `traffic` (файлы Go не изменялись в Phase 3; см. 9.3). Полный `scripts/verify.sh` (web-часть,
+  `npm ci`) локально не запускался; CI — источник истины.
+
+### 9.6. Итог Phase 3
+
+**PHASE 3 IMPLEMENTED — READY FOR INDEPENDENT REVIEW.** Единая команда `./artex start`
+реализована, покрыта unit/mock/real-VM тестами и подключена к `scripts/verify.sh` и CI;
+SEC-01 остаётся открытым, независимое ревью и проверки раздела 5 не заменяются этой фазой.

@@ -219,7 +219,11 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
       scripts/test-docker-sock.sh scripts/test-verify.sh \
       scripts/test-build-packaging.sh scripts/test-runner-token.sh \
       scripts/test-hardening-stage1.sh scripts/test-hardening-stage2.sh \
-      scripts/artex-vm.sh scripts/test-sec01-vm.sh
+      scripts/artex-vm.sh scripts/test-sec01-vm.sh \
+      artex scripts/artex-bootstrap.sh scripts/artex-doctor-guest.sh \
+      scripts/lib/artex-common.sh scripts/lib/artex-secrets.sh \
+      scripts/test-phase3-secrets.sh scripts/test-phase3-bootstrap.sh \
+      scripts/test-phase3-cli.sh scripts/test-phase3-vm.sh
   else
     printf 'note: shellcheck is not installed; skipping the shellcheck step\n'
   fi
@@ -240,6 +244,10 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
   run_step "reset password tests" bash scripts/test-reset-password.sh
   run_step "backup env tests" bash scripts/test-backup-env.sh
   run_step "verification script tests" bash scripts/test-verify.sh
+  run_step "phase3 secrets unit tests" bash scripts/test-phase3-secrets.sh
+  run_step "phase3 bootstrap mock tests" bash scripts/test-phase3-bootstrap.sh
+  run_step "phase3 CLI mock tests" bash scripts/test-phase3-cli.sh
+  run_step "phase3 real-VM E2E (opt-in; skipped unless ARTEX_E2E_VM=1)" bash scripts/test-phase3-vm.sh
 fi
 
 printf '\n'

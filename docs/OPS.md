@@ -2,7 +2,65 @@
 
 ## 1. Startup
 
-Docker (recommended):
+### 1.1. Default: zero-configuration isolated VM (`./artex start`)
+
+```bash
+git clone https://github.com/DemonOfEnd/ARTEX-Hardened.git
+cd ARTEX-Hardened && ./artex start
+```
+
+This is the supported secure path. `./artex start`:
+
+- checks the host (macOS 13.5+ / Linux, x86_64 or arm64, ≥2 CPUs, ≥8 GiB RAM, ≥15 GiB free disk,
+  `curl`, and Lima `limactl`); Lima is offered via Homebrew only on an interactive macOS terminal
+  and never installed without a `y`; non-interactive runs fail with the install command;
+- creates or reuses the Lima VM (`artex-vm`, no host mounts; 4 GiB RAM on 8–11 GiB hosts, 6 GiB
+  otherwise; override with `ARTEX_VM_NAME`, `ARTEX_VM_CPUS`, `ARTEX_VM_MEMORY_GIB`,
+  `ARTEX_VM_DISK_GIB`, `ARTEX_VM_TYPE`);
+- copies the checkout into `/home/artex/artex` in the VM (`.env`, keys, data, backups, `.git`,
+  `node_modules`, `dist`, `bin` are excluded) and runs `scripts/artex-bootstrap.sh` there;
+- generates `POSTGRES_PASSWORD` and `ARTEX_RUNNER_TOKEN` (32 random bytes each, 64 lowercase hex)
+  on first initialization only, writing them straight to `.env` (mode `0600`) inside the VM. The
+  host launcher never creates, reads or prints `.env`; secrets are never passed on argv, stdout,
+  stderr or logs. If an existing `pgdata` volume is present but `.env` is missing or has a
+  placeholder password, bootstrap refuses to run instead of generating a new password for an
+  existing database;
+- records a SHA-256 fingerprint of all build inputs (excluding `.env*`, `.git`, runtime data) in
+  `~/.artex/build.hash` inside the VM. A repeated `./artex start` skips the image build when the
+  fingerprint matches and all four images exist; the hash is written only after a successful build;
+- starts compose services, waits for `postgres`/`artex-runner` to be `healthy` and `artex` to be
+  `running`, waits for the guest `/api/ready` to report `{"ready":true}`, and finally verifies the
+  same endpoint from the host. Readiness is never claimed before that; a failure prints
+  `[FAIL] <stage>: <message>`, `stage:` and `recovery:`.
+
+Commands: `./artex start|stop|restart|update|status|doctor|logs|backup|help`; global flags
+`--verbose` and `--no-color`. `stop` keeps the VM, volumes, data and secrets; `start` after `stop`
+reuses them; `restart` restarts compose services without a rebuild; `update` syncs the checkout,
+rebuilds and recreates services; `./artex backup [--with-data] [--keep N]` runs
+`scripts/backup.sh` inside the VM. `./artex doctor` checks the host, tools, ports (only `limactl`
+on loopback is accepted), VM isolation, guest services and host-side readiness; a cleanly stopped
+VM is a warning, an absent or uninitialised VM is a failure.
+
+State on the host: `~/.local/state/artex/` (lock, mode 0700; logs mode 0600; `XDG_STATE_HOME`
+respected) and `~/.config/artex-hardened/artex-vm.yaml` (`XDG_CONFIG_HOME` respected). Inside the
+VM: `~/artex/.env` and `~/artex/backups/` (mode 0600), `~/.artex/logs/{build,up,secrets}.log`
+(mode 0600), `~/.artex/build.hash` (mode 0600). `./artex logs --build` shows the last 200 lines of
+the build log; `./artex logs [--tail N] [--follow] [service]` shows compose logs.
+
+Host timeout and lock overrides (rarely needed): `ARTEX_HOST_READY_TIMEOUT` (45 s),
+`ARTEX_HOST_READY_POLL`, `ARTEX_READY_TIMEOUT` (guest, 150 s), `ARTEX_VM_BOOT_TIMEOUT` (180 s),
+`ARTEX_LOCK_TIMEOUT` (600 s), `ARTEX_LOCK_POLL`, `ARTEX_NO_INSTALL=1` (never prompt for Lima).
+
+For a clean reinstall destroy the VM explicitly — this deletes `.env`, keys, data and the database
+inside it: `./scripts/artex-vm.sh destroy --force` (uses `ARTEX_VM_NAME`, default `artex-vm`). A
+normal `./artex stop` or `./artex start` never deletes anything.
+
+### 1.2. Manual host Docker (advanced; no VM isolation by default)
+
+These steps are for development or environments where the Lima VM is not an option. They run
+Docker on the host and do **not** provide the isolated-VM boundary; on Docker Desktop the shared
+host directories remain visible to the runner's Docker socket. See
+`docs/hardening/DOCKER_SOCKET_ISOLATION.md`.
 
 ```bash
 cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24) and ARTEX_RUNNER_TOKEN (openssl rand -hex 32); optionally an LLM key
@@ -22,7 +80,8 @@ stream for the command above. The persisted application log only records that
 a token was issued. Remove the line containing the token before sharing
 startup logs or screenshots.
 
-From source (no embedded UI):
+### 1.3. From source (no embedded UI)
+
 
 ```bash
 go run ./cmd/artex                       # backend only, 127.0.0.1:8787
@@ -60,6 +119,17 @@ Agent profiles, providers, notifications and other runtime settings live in the 
 and are edited in **System → LLM / Settings / Notify**, not in `config.json`.
 
 ## 3. Backup and restore
+
+With the VM launcher the dump runs inside the VM; archives stay in `~/artex/backups` inside
+`artex-vm` (mode `0600`, 14 rotations, excluded from checkout sync):
+
+```bash
+./artex backup                          # database dump only
+./artex backup --with-data --keep 30    # also archive the data directory
+limactl shell artex-vm tar -C /home/artex/artex -cf - backups | tar -C <host-dir> -xf -
+```
+
+On the host, with manual Docker:
 
 ```bash
 scripts/backup.sh                       # database dump only, 14 rotations

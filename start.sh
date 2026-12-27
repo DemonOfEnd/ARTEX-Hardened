@@ -14,7 +14,15 @@ set -u
 
 cd "$(dirname "$0")" || exit 1
 
-BIN=./artex
+# Releases name the binary ./artex; a checkout build puts it in ./bin/artex so
+# the repository-root ./artex launcher stays in place. ARTEX_BIN overrides both.
+if [ -n "${ARTEX_BIN:-}" ]; then
+	BIN="$ARTEX_BIN"
+elif [ -x ./bin/artex ]; then
+	BIN=./bin/artex
+else
+	BIN=./artex
+fi
 [ -x "$BIN" ] || { echo "[artex] executable $BIN not found" >&2; exit 1; }
 
 MAX_DELAY=60

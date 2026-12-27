@@ -17,7 +17,7 @@ and every finding stays bound to the assets and HTTP traffic that prove it.
 [![Go](https://img.shields.io/github/go-mod/go-version/BaaRai/ARTEX?color=6b34db)](go.mod)
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
 
-[Quick start](#quick-start) · [Install guide](INSTALL.md) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Installation](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Advanced Configuration](#advanced-configuration) · [Configuration](#configuration) · [Operations](#operations) · [Security](SECURITY.md)
 
 [![Join us on Discord](https://img.shields.io/badge/JOIN%20US%20ON-DISCORD-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh) [![Follow me on X](web/public/x-badge-big.svg)](https://x.com/racem_m3lm)
 
@@ -44,42 +44,78 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ---
 
-> **Installing ARTEX for the first time?** [INSTALL.md](INSTALL.md) has the three-command Docker
-> setup, the first login with the setup token, and fixes for the most common installation errors.
+> **Installing ARTEX for the first time?** Run the two commands under [Quick start](#quick-start).
+> Manual `.env`/Docker/GHCR setups are only in [Advanced Configuration](#advanced-configuration).
 
 ## Quick start
 
-```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
-cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -base64 24), ARTEX_RUNNER_TOKEN (openssl rand -hex 32), optionally an LLM key
-docker compose build artex artex-runner
-docker compose --profile build-only build artex-worker artex-egress-proxy
-docker compose up -d            # starts PostgreSQL, the panel and the runner
-```
-
-The `artex-worker` and `artex-egress-proxy` images are build-only services: the runner
-instantiates them per task from the Docker socket, and a plain `docker compose up -d --build`
-does not build them, so the first task of a fresh install would fail with
-`No such image: artex-egress-proxy:local` (#900).
-
-Open **http://localhost:8787**. On the first visit `/setup` asks for the one-time setup token
-printed at startup:
+Two commands. No manual `.env`, no secrets to generate, no Docker setup on the host:
 
 ```bash
-docker compose logs artex | grep "Setup token"
+git clone https://github.com/DemonOfEnd/ARTEX-Hardened.git
+cd ARTEX-Hardened && ./artex start
 ```
 
-> **On Docker Desktop for Windows or macOS**, add the Desktop overlay so agent isolation holds:
-> run the two build commands above, then start with
-> `docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d`. Without it the
-> `artex` container crash-loops on the isolation self-test. See
-> [Docker Desktop on Windows and macOS](#docker-desktop-on-windows-and-macos).
+`./artex start` checks the host, creates (or reuses) a dedicated Lima Linux VM with no host
+mounts, copies the checkout into it, generates the PostgreSQL password and runner token inside
+the VM (`.env`, mode `0600`, never printed to the terminal, logs or argv), builds the four images
+only when their inputs changed, starts the stack and waits until the panel's own
+`http://127.0.0.1:8787/api/ready` answers **from the host**. The last line is:
 
-> Multi-arch release images (`linux/amd64`, `linux/arm64`) are published to GitHub Container
-> Registry at `ghcr.io/baarai/artex`; `0.7.1` and later pull anonymously. For pulling the
-> prebuilt image and all other installation paths (script, binaries, source, release archives),
-> see [Installation](#installation).
+```text
+ARTEX is ready. http://127.0.0.1:8787
+```
+
+Open **http://127.0.0.1:8787**. On the first visit `/setup` asks for the one-time setup token
+printed in the panel's startup log:
+
+```bash
+./artex logs artex | grep "Setup token"
+```
+
+Remove that line before sharing logs or screenshots. Then add your LLM provider in
+**System → LLM**. The panel binds to loopback only (`127.0.0.1:8787`); `8788` is the traffic
+proxy.
+
+**Requirements:** macOS 13.5+ (Intel or Apple silicon) or Linux (KVM), at least 2 logical CPUs,
+8 GiB RAM (16 GiB recommended; an 8–11 GiB host sizes the VM to 4 GiB instead of 6 GiB),
+15 GiB free disk, `curl`, and [Lima](https://lima-vm.io/docs/installation/) (`limactl`).
+On interactive macOS, `./artex start` offers to install Lima with Homebrew (`brew install lima`)
+and waits for a `y`; it never installs anything silently, and non-interactive runs fail with the
+install command. Docker on the host is **not** used or required: ARTEX runs in its own Linux VM
+with its own Docker daemon and no host directories mounted, so Docker Desktop's shared `/Users`
+is not reachable from a compromised runner (the SEC-01 mitigation; it reduces blast radius and is
+not a proof that the risk is eliminated — see
+[docs/hardening/DOCKER_SOCKET_ISOLATION.md](docs/hardening/DOCKER_SOCKET_ISOLATION.md)).
+
+### Day-to-day commands
+
+| Command | What it does |
+| --- | --- |
+| `./artex status` | VM state, container status and host-side readiness |
+| `./artex doctor` | Host, VM isolation, secrets/config, services and readiness checks with recovery hints |
+| `./artex logs [--tail N] [--follow] [service]` | Panel/runner/PostgreSQL logs (`service`: `postgres`, `artex`, `artex-runner`, `artex-worker`, `artex-egress-proxy`, default `artex`; N ≤ 100000) |
+| `./artex logs --build` | Last lines of the image build log inside the VM |
+| `./artex restart` | Restart services inside the VM (no rebuild, data and secrets preserved) |
+| `./artex update` | Sync the checkout, rebuild images, recreate services; data, volumes and secrets preserved |
+| `./artex stop` / `./artex start` | Stop services and the VM, or start them again (the VM, volumes, `.env` and keys are kept) |
+| `./artex backup [--with-data] [--keep N]` | Database dump (and optional data archive) inside the VM, mode `0600`, rotated locally |
+| `--verbose` / `--no-color` | Show captured build/sync/guest logs, or disable ANSI colour |
+
+**Idempotent and safe to repeat.** Running `./artex start` on an already-working install does not
+regenerate secrets, does not remove volumes or reset the database, does not recreate the VM and
+does not rebuild unchanged images. A failure never prints the ready banner: every error has
+`[FAIL] <stage>: <message>`, `stage:` and `recovery:` lines. Host-side logs live in
+`~/.local/state/artex/logs/` (mode `0600`); guest logs and `.env` stay in the VM under
+`~/.artex/logs/` and `~/artex/`. Secrets are generated on first initialization only, never exist
+on the host, and are never read from or printed by the host launcher. `./artex stop` keeps all
+data; use `limactl delete` only if you deliberately want to destroy the VM (see
+[Operations](#operations)).
+
+To restore a backup or copy archives out of the VM, and for manual installation paths (Docker
+Compose on the host, Docker Desktop overlay, GHCR images, install script, prebuilt binaries,
+source builds), see [Advanced Configuration](#advanced-configuration) and
+[docs/OPS.md](docs/OPS.md).
 
 ---
 
@@ -384,12 +420,21 @@ worker remains confined to the intent it claimed.
 
 ---
 
-## Installation
+## Advanced Configuration
+
+The default, supported secure path is the two-line Quick start above (`./artex start`). The
+manual procedures in this section are for development, Kubernetes/Helm, prebuilt binaries, or
+environments where the Lima VM is not an option. They run Docker on the host (or expose the
+service directly) and do **not** provide the isolated-VM boundary by default; on Docker Desktop
+they rely on the Desktop overlay, which still shares configured host directories with the
+runner's Docker socket. Read
+[docs/hardening/DOCKER_SOCKET_ISOLATION.md](docs/hardening/DOCKER_SOCKET_ISOLATION.md) and
+[docs/hardening/OPERATOR_CHECKLIST.md](docs/hardening/OPERATOR_CHECKLIST.md) first.
 
 > Requires **PostgreSQL**; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or
 > `OPENAI_API_KEY`, also configurable in the UI).
 
-### Option 1: one-click install script (recommended)
+### Option 1: host install script
 
 ```bash
 git clone https://github.com/BaaRai/ARTEX.git

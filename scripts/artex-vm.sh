@@ -6,8 +6,8 @@
 # The VM is created with mounts: [] (Lima's built-in default is also no mounts;
 # we never use the _default/mounts template) and its own Docker Engine installed
 # from Ubuntu packages. The checkout is copied in as a tar stream that excludes
-# .git, .env, .env.bak, backups/, data/, keys/, config.json, node_modules and
-# dist, so host secrets are not sent to the VM. ARTEX's .env is then generated
+# .git, .env, other .env.* files, backups/, data/, keys/, config.json,
+# node_modules, dist and bin, so host secrets are not sent to the VM. ARTEX's .env is then generated
 # inside the VM by ./install.sh.
 #
 # This reduces the blast radius of SEC-01; it is not a proof that the risk is
@@ -290,13 +290,22 @@ cmd_copy(){
   for f in "$ROOT"/*; do
     name="${f##*/}"
     case "$name" in
-      .git|.env|.env.bak|backups|data|keys|config.json|node_modules|dist) continue ;;
+      .git|.env|.env.bak|backups|data|keys|config.json|node_modules|dist|bin) continue ;;
+      .env.*)
+        # Never send other host .env* files (possible real secrets); the
+        # non-secret template is the one exception the VM needs.
+        [ "$name" = ".env.example" ] || continue ;;
     esac
     entries+=("./$name")
   done
   shopt -u nullglob dotglob
   [ "${#entries[@]}" -gt 0 ] || die "nothing to copy from $ROOT"
-  ( cd "$ROOT" && tar -cf - -- "${entries[@]}" ) | limactl shell --tty=false "$VM_NAME" bash -c 'set -eu; umask 077; mkdir -p "$HOME/artex"; tar -xmf - -C "$HOME/artex"; chmod 700 "$HOME/artex"'
+  # Keep file mtimes: the guest bootstrap fingerprints the checkout with a tar
+  # stream over build inputs (which includes mtimes), so a byte-identical copy
+  # must not change the fingerprint. COPYFILE_DISABLE stops macOS bsdtar from
+  # embedding extended attributes (SCHILY.fflags pax headers) that GNU tar
+  # would otherwise warn about.
+  ( cd "$ROOT" && COPYFILE_DISABLE=1 tar -cf - -- "${entries[@]}" ) | limactl shell --tty=false "$VM_NAME" bash -c 'set -eu; umask 077; mkdir -p "$HOME/artex"; tar -xf - -C "$HOME/artex"; chmod 700 "$HOME/artex"'
   ok "checkout copied (no host .env, backups, keys, data or config.json were sent)"
 }
 

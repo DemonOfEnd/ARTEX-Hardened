@@ -1,0 +1,844 @@
+#!/usr/bin/env bash
+# ARTEX launcher — Phase 3 zero-configuration secure bootstrap.
+#
+# Usage: ./artex COMMAND [OPTIONS]   (see ./artex help)
+#
+# One command (`./artex start`) checks the host, creates/starts a dedicated
+# Lima VM with no host mounts (variant A for SEC-01), copies this checkout
+# into it (host secrets and data are never sent), generates strong .env
+# secrets inside the VM on first initialisation, builds images only when
+# needed, starts the stack and waits for real readiness. Re-running it is
+# safe: .env, the database volume, keys and data are preserved.
+#
+# The launcher keeps no secrets on the host and never prints them. All secrets
+# live in ~/artex/.env inside the VM (mode 0600).
+#
+# Bash 3.2 compatible (macOS /bin/bash).
+set -euo pipefail
+
+_self_path="${BASH_SOURCE[0]:-$0}"
+REPO_DIR="$(cd "$(dirname "$_self_path")" && pwd)"
+# shellcheck source=scripts/lib/artex-common.sh
+. "$REPO_DIR/scripts/lib/artex-common.sh"
+
+VM_NAME="${ARTEX_VM_NAME:-artex-vm}"
+GUEST_DIR="/home/artex/artex"
+GUEST_URL="http://127.0.0.1:8787"
+HOST_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/artex"
+HOST_LOG_DIR="$HOST_STATE/logs"
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}"
+VERBOSE="${ARTEX_VERBOSE:-0}"
+NO_COLOR_FLAG=0
+LOCK_DIR=""
+C_RESET=""
+C_OK=""
+C_FAIL=""
+C_WARN=""
+C_DIM=""
+HOST_MEM_GIB=0
+
+usage(){
+  cat <<'EOF'
+Usage: ./artex COMMAND [OPTIONS]
+
+Zero-configuration bootstrap for ARTEX in an isolated Lima VM.
+
+Commands:
+  start      Bootstrap on first run or start ARTEX; safe to re-run
+  stop       Stop the ARTEX services and the VM (data, volumes and secrets are kept)
+  restart    Restart the stack and wait for readiness
+  status     Show VM, container and readiness status
+  doctor     Check host, VM, secrets, images and service health
+  logs       Show container logs: logs [-f] [--tail N] [SERVICE] | logs --build
+  update     Sync this checkout, rebuild images, recreate services, wait for readiness
+  backup     Back up the database inside the VM: backup [--with-data] [--keep N]
+  help       Show this help
+
+Options:
+  --verbose   Show Docker/build output and diagnostic details
+  --no-color  Disable colored output (also NO_COLOR=1)
+
+Environment:
+  ARTEX_VM_NAME          Lima VM name (default artex-vm; [a-z][a-z0-9-]*)
+  ARTEX_VM_CPUS          VM CPUs (default 3, 1..4)
+  ARTEX_VM_MEMORY_GIB    VM memory (default 6, or 4 on hosts under 12 GiB RAM)
+  ARTEX_VM_DISK_GIB      VM disk (default 30, 10..200)
+  ARTEX_VM_TYPE          vz | qemu (default: vz on macOS 13.5+, else qemu)
+  ARTEX_READY_TIMEOUT    Seconds to wait for readiness inside the VM (default 150)
+  ARTEX_VM_BOOT_TIMEOUT  Seconds to wait for Docker inside the VM (default 180)
+  ARTEX_LOCK_TIMEOUT     Seconds to wait for another artex run (default 600)
+
+First run requires Lima (macOS: brew install lima). The launcher asks before
+installing it with Homebrew on an interactive terminal; it never installs
+system packages without consent.
+EOF
+}
+
+# ── Output ───────────────────────────────────────────────────────────────────
+setup_colors(){
+  C_RESET=""; C_OK=""; C_FAIL=""; C_WARN=""; C_DIM=""
+  if [ "$NO_COLOR_FLAG" = "1" ] || [ -n "${NO_COLOR:-}" ] || [ -n "${ARTEX_NO_COLOR:-}" ]; then
+    return 0
+  fi
+  if [ ! -t 1 ] || [ "${TERM:-dumb}" = "dumb" ]; then
+    return 0
+  fi
+  C_RESET=$'\033[0m'
+  C_OK=$'\033[32m'
+  C_FAIL=$'\033[31m'
+  C_WARN=$'\033[33m'
+  C_DIM=$'\033[2m'
+}
+
+stage_ok(){
+  local stage="$1" detail="${2:-}"
+  if [ -n "$detail" ]; then
+    printf '%s[OK]%s %s (%s)\n' "$C_OK" "$C_RESET" "$stage" "$detail"
+  else
+    printf '%s[OK]%s %s\n' "$C_OK" "$C_RESET" "$stage"
+  fi
+}
+
+stage_warn(){
+  printf '%s[WARN]%s %s\n' "$C_WARN" "$C_RESET" "$1"
+}
+
+# stage_fail STAGE MESSAGE RECOVERY — print an actionable failure and exit 1.
+stage_fail(){
+  local stage="$1" msg="$2" recovery="${3:-}"
+  printf '%s[FAIL]%s %s: %s\n' "$C_FAIL" "$C_RESET" "$stage" "$msg" >&2
+  printf '       stage: %s\n' "$stage" >&2
+  if [ -n "$recovery" ]; then
+    printf '       recovery: %s\n' "$recovery" >&2
+  fi
+  exit 1
+}
+
+progress(){
+  printf '%s[..]%s %s\n' "$C_DIM" "$C_RESET" "$1" >&2
+}
+
+usage_error(){
+  local msg="$1"
+  printf 'artex: %s\n' "$msg" >&2
+  usage >&2
+  exit 2
+}
+
+# ── Host lock and logging ────────────────────────────────────────────────────
+cleanup_host(){
+  if [ -n "$LOCK_DIR" ]; then
+    artex_lock_release "$LOCK_DIR"
+    LOCK_DIR=""
+  fi
+}
+trap cleanup_host EXIT
+
+prepare_host_state(){
+  if ! mkdir -p "$HOST_STATE" 2>/dev/null || ! chmod 700 "$HOST_STATE" 2>/dev/null; then
+    stage_fail "System requirements" "cannot prepare the host state directory $HOST_STATE" \
+      "check permissions of $STATE_ROOT and rerun ./artex"
+  fi
+  if ! mkdir -p "$HOST_LOG_DIR" 2>/dev/null || ! chmod 700 "$HOST_LOG_DIR" 2>/dev/null; then
+    stage_fail "System requirements" "cannot prepare the host log directory $HOST_LOG_DIR" \
+      "check permissions of $STATE_ROOT and rerun ./artex"
+  fi
+}
+
+acquire_host_lock(){
+  prepare_host_state
+  LOCK_DIR="$HOST_STATE/$VM_NAME.lock"
+  if ! artex_lock_acquire "$LOCK_DIR"; then
+    stage_fail "Bootstrap lock" "another ./artex command for VM '$VM_NAME' is still running" \
+      "wait for it to finish and rerun ./artex start; if no artex process is alive, remove $LOCK_DIR"
+  fi
+}
+
+# run_logged LOGFILE COMMAND... — run COMMAND with output captured in a 0600
+# log; in --verbose mode also print it to stderr.
+run_logged(){
+  local log="$1" rc=0
+  shift
+  ( umask 077; "$@" > "$log" 2>&1 ) || rc=$?
+  if [ "$VERBOSE" = "1" ] && [ -s "$log" ]; then
+    sed 's/^/    /' "$log" >&2 || true
+  fi
+  return "$rc"
+}
+
+# ── Host preflight ───────────────────────────────────────────────────────────
+host_preflight(){
+  local os arch cpus mem_bytes free_kib min_cpus min_mem_gib min_disk_gib
+  local lima_ver ans=""
+
+  os="$(uname -s 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+  case "$os" in
+    Darwin|Linux) ;;
+    *) stage_fail "System requirements" "unsupported operating system: ${os:-unknown}" \
+         "use macOS 13.5+ (Intel or Apple silicon) or Linux with Lima and qemu" ;;
+  esac
+  case "$arch" in
+    x86_64|arm64|aarch64) ;;
+    *) stage_fail "System requirements" "unsupported CPU architecture: ${arch:-unknown}" \
+         "use a 64-bit x86_64 or arm64 host" ;;
+  esac
+  if [ "$os" = "Darwin" ]; then
+    local mac_ver
+    mac_ver="$(sw_vers -productVersion 2>/dev/null || printf '0')"
+    if ! printf '%s\n' "$mac_ver" | awk -F. '($1+0)>13 || (($1+0)==13 && ($2+0)>=5) {ok=1} END{exit ok?0:1}'; then
+      if [ "${ARTEX_VM_TYPE:-}" != "qemu" ] && ! command -v qemu-system-x86_64 >/dev/null 2>&1 && ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+        stage_fail "System requirements" "macOS ${mac_ver} is older than 13.5 and qemu is not installed" \
+          "upgrade macOS to 13.5+ (Lima vz), or install qemu (brew install qemu) and set ARTEX_VM_TYPE=qemu"
+      fi
+    fi
+  fi
+
+  min_cpus="${ARTEX_MIN_HOST_CPUS:-2}"
+  min_mem_gib="${ARTEX_MIN_HOST_MEM_GIB:-8}"
+  min_disk_gib="${ARTEX_MIN_HOST_DISK_GIB:-15}"
+  cpus="$(artex_cpu_count)"
+  mem_bytes="$(artex_mem_bytes)"
+  if artex_is_uint "$cpus" && [ "$cpus" -lt "$min_cpus" ]; then
+    stage_fail "System requirements" "the host has $cpus logical CPU(s), at least $min_cpus required" \
+      "use a machine with at least ${min_cpus} CPUs"
+  fi
+  if artex_is_uint "$mem_bytes"; then
+    HOST_MEM_GIB=$((mem_bytes / 1073741824))
+    if [ "$HOST_MEM_GIB" -lt "$min_mem_gib" ]; then
+      stage_fail "System requirements" "the host has ${HOST_MEM_GIB} GiB RAM, at least ${min_mem_gib} GiB required" \
+        "use a machine with at least ${min_mem_gib} GiB RAM (16 GiB recommended for the default 6 GiB VM)"
+    fi
+  else
+    HOST_MEM_GIB=0
+  fi
+  free_kib="$(artex_free_kib "$REPO_DIR" || true)"
+  if artex_is_uint "$free_kib" && [ "$free_kib" -lt $((min_disk_gib * 1024 * 1024)) ]; then
+    stage_fail "System requirements" "only $((free_kib / 1048576)) GiB free on the volume holding this checkout, at least ${min_disk_gib} GiB required" \
+      "free disk space on the host (the VM disk and its images live under ~/.lima) and rerun ./artex start"
+  fi
+
+  if ! command -v limactl >/dev/null 2>&1; then
+    if [ "$os" = "Darwin" ] && [ -t 0 ] && [ -t 1 ] && [ -z "${ARTEX_NO_INSTALL:-}" ] && command -v brew >/dev/null 2>&1; then
+      printf 'Lima (limactl) is required to run ARTEX in an isolated VM.\n'
+      printf 'Install it now with Homebrew (brew install lima)? [y/N]: '
+      read -r ans || ans=""
+      case "$ans" in
+        y|Y|yes|YES)
+          if ! run_logged "$HOST_LOG_DIR/install-lima.log" brew install lima; then
+            stage_fail "System requirements" "brew install lima failed (see $HOST_LOG_DIR/install-lima.log)" \
+              "install Lima manually (https://lima-vm.io/docs/installation/), then rerun ./artex start"
+          fi ;;
+        *)
+          stage_fail "System requirements" "Lima (limactl) is required but was not installed" \
+            "install it with: brew install lima   (then rerun ./artex start)" ;;
+      esac
+    elif [ "$os" = "Darwin" ]; then
+      stage_fail "System requirements" "Lima (limactl) is not installed" \
+        "install it with: brew install lima   (then rerun ./artex start)"
+    else
+      stage_fail "System requirements" "Lima (limactl) is not installed" \
+        "install Lima and qemu (https://lima-vm.io/docs/installation/), then rerun ./artex start"
+    fi
+    if ! command -v limactl >/dev/null 2>&1; then
+      stage_fail "System requirements" "limactl is still not available after installation" \
+        "open a new terminal (refresh PATH) and rerun ./artex start"
+    fi
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    stage_fail "System requirements" "curl is not installed" \
+      "install curl (macOS ships it; on Linux: apt-get install curl) and rerun ./artex start"
+  fi
+  lima_ver="$(limactl --version 2>/dev/null | awk 'NF {v=$NF} END {print v}' || true)"
+  PREFLIGHT_OS="$os"
+  PREFLIGHT_ARCH="$arch"
+  PREFLIGHT_CPUS="${cpus:-?}"
+  PREFLIGHT_LIMA="${lima_ver:-installed}"
+  PREFLIGHT_FREE_GIB=$(( ${free_kib:-0} / 1048576 ))
+}
+
+# check_host_ports VM_RUNNING — ensure 8787/8788 are either free or held by
+# Lima's loopback forwarder for this VM. Anything else is a conflict.
+check_host_ports(){
+  local vm_running="$1" port out cmd pid addr
+  command -v lsof >/dev/null 2>&1 || return 0
+  for port in 8787 8788; do
+    out="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $1 "\t" $2 "\t" $9}' || true)"
+    [ -n "$out" ] || continue
+    while IFS=$'\t' read -r cmd pid addr; do
+      [ -n "${addr:-}" ] || continue
+      case "$addr" in
+        127.0.0.1:"$port"|"[::1]":"$port"|localhost:"$port") ;;
+        *) stage_fail "System requirements" "port $port is listening on a non-loopback address ($addr, $cmd pid $pid)" \
+             "stop $cmd or bind it to 127.0.0.1; ./artex only exposes loopback ports" ;;
+      esac
+      if [ "$cmd" != "limactl" ]; then
+        stage_fail "System requirements" "port $port is already in use by $cmd (pid $pid)" \
+          "stop $cmd or free port $port, then rerun ./artex start"
+      fi
+      if [ "$vm_running" != "yes" ]; then
+        stage_fail "System requirements" "port $port is already in use by $cmd (pid $pid)" \
+          "stop that process (a port forward from another VM or app) or free port $port, then rerun ./artex start"
+      fi
+    done <<EOF
+$out
+EOF
+  done
+}
+
+preflight_detail(){
+  printf '%s %s · %s CPU · %s GiB RAM · %s GiB free · Lima %s' \
+    "$PREFLIGHT_OS" "$PREFLIGHT_ARCH" "$PREFLIGHT_CPUS" "$HOST_MEM_GIB" "$PREFLIGHT_FREE_GIB" "$PREFLIGHT_LIMA"
+}
+
+# ── Lima VM ──────────────────────────────────────────────────────────────────
+vm_status(){
+  local line status
+  line="$(limactl list --json 2>/dev/null | grep -E '"name"[[:space:]]*:[[:space:]]*"'"$VM_NAME"'"' | head -n 1 || true)"
+  if [ -z "$line" ]; then
+    printf 'absent'
+    return 0
+  fi
+  status="$(printf '%s\n' "$line" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  printf '%s' "${status:-unknown}"
+}
+
+vm_build_identity(){
+  BUILD_VERSION=""
+  BUILD_REVISION=""
+  if command -v git >/dev/null 2>&1 && git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    BUILD_VERSION="$(git -C "$REPO_DIR" describe --tags --always --dirty 2>/dev/null || true)"
+    BUILD_REVISION="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
+}
+
+ensure_vm(){
+  local status lima_ver mounts
+  status="$(vm_status)"
+  case "$status" in
+    Running)
+      progress "Isolated VM $VM_NAME is already running"
+      ;;
+    absent)
+      progress "Creating isolated Lima VM $VM_NAME (first run downloads Ubuntu and installs Docker; this can take several minutes)"
+      if ! run_logged "$HOST_LOG_DIR/vm-create.log" "$REPO_DIR/scripts/artex-vm.sh" create; then
+        stage_fail "Isolated VM" "creating Lima VM '$VM_NAME' failed (log: $HOST_LOG_DIR/vm-create.log)" \
+          "check virtualization support and that limactl works ('limactl list'); inspect $HOST_LOG_DIR/vm-create.log; then rerun ./artex start"
+      fi ;;
+    *)
+      progress "Starting isolated Lima VM $VM_NAME (current status: $status)"
+      if ! run_logged "$HOST_LOG_DIR/vm-start.log" limactl start --tty=false "$VM_NAME"; then
+        stage_fail "Isolated VM" "starting Lima VM '$VM_NAME' failed (log: $HOST_LOG_DIR/vm-start.log)" \
+          "inspect $HOST_LOG_DIR/vm-start.log and 'limactl list $VM_NAME'; then rerun ./artex start"
+      fi ;;
+  esac
+
+  # Wait for the guest shell and its Docker engine.
+  local timeout="${ARTEX_VM_BOOT_TIMEOUT:-180}" poll="${ARTEX_VM_POLL:-2}" deadline waited=0
+  case "$timeout" in ''|*[!0-9]*) timeout=180 ;; esac
+  deadline=$(( $(date +%s) + timeout ))
+  while ! limactl shell --tty=false "$VM_NAME" bash -c 'docker info >/dev/null 2>&1' >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      stage_fail "Isolated VM" "Docker inside VM '$VM_NAME' did not become reachable within ${timeout}s" \
+        "wait a few seconds and rerun ./artex start; diagnose with: limactl shell $VM_NAME sudo systemctl status docker"
+    fi
+    sleep "$poll"
+    waited=$((waited + 1))
+  done
+
+  # SEC-01 variant A: the VM must never have a host directory mounted.
+  mounts="$(limactl shell --tty=false "$VM_NAME" bash -c 'findmnt -rn -t 9p,virtiofs,sshfs -o TARGET 2>/dev/null | tr "\n" " "' 2>/dev/null | sed 's/ *$//' || true)"
+  if [ -n "$mounts" ]; then
+    stage_fail "Isolated VM" "host directories are mounted inside VM '$VM_NAME': $mounts" \
+      "recreate the VM with 'mounts: []' (./artex never adds host mounts); see docs/hardening/DOCKER_SOCKET_ISOLATION.md"
+  fi
+  lima_ver="$(limactl --version 2>/dev/null | awk 'NF {v=$NF} END {print v}' || true)"
+  stage_ok "Isolated VM" "$VM_NAME · Lima ${lima_ver:-installed} · running, no host mounts"
+}
+
+sync_checkout(){
+  progress "Syncing this checkout into $VM_NAME (host secrets and data are excluded)"
+  if run_logged "$HOST_LOG_DIR/sync.log" "$REPO_DIR/scripts/artex-vm.sh" copy; then
+    stage_ok "Source sync" "checkout copied; .env, keys, data, backups and .git stay out of the transfer"
+  else
+    stage_fail "Source sync" "copying the checkout into VM '$VM_NAME' failed (log: $HOST_LOG_DIR/sync.log)" \
+      "verify the VM is responsive ('limactl shell $VM_NAME true'), inspect $HOST_LOG_DIR/sync.log, then rerun ./artex start"
+  fi
+}
+
+# ── Guest bootstrap call ─────────────────────────────────────────────────────
+run_guest_bootstrap(){
+  local flags="$1"
+  local cmd rc line f1 f2 f3 guest_rc=""
+  local saw_fail=0 GUEST_FAIL_STAGE="" GUEST_FAIL_MSG="" GUEST_FAIL_RECOVERY=""
+  local guest_log="$HOST_LOG_DIR/guest.log"
+
+  ( umask 077; : > "$guest_log" ) || true
+
+  cmd="cd $(artex_shq "$GUEST_DIR") && ARTEX_VERBOSE=$(artex_shq "$VERBOSE") ARTEX_VM_NAME=$(artex_shq "$VM_NAME") ARTEX_BUILD_VERSION=$(artex_shq "${BUILD_VERSION:-}") ARTEX_BUILD_REVISION=$(artex_shq "${BUILD_REVISION:-}") ARTEX_READY_TIMEOUT=$(artex_shq "${ARTEX_READY_TIMEOUT:-150}") ./scripts/artex-bootstrap.sh --protocol${flags:+ $flags}"
+
+  while IFS= read -r line; do
+    case "$line" in
+      ARTEX_STAGE\|*)
+        IFS='|' read -r _ f1 f2 f3 <<< "$line" || true
+        if [ "$f1" = "OK" ] && [ "$f2" != "Application readiness" ]; then
+          stage_ok "$f2" "$f3"
+        fi
+        printf '%s\n' "$line" >> "$guest_log"
+        ;;
+      ARTEX_FAIL\|*)
+        IFS='|' read -r _ f1 f2 f3 <<< "$line" || true
+        saw_fail=1
+        GUEST_FAIL_STAGE="$f1"
+        GUEST_FAIL_MSG="$f2"
+        GUEST_FAIL_RECOVERY="$f3"
+        printf '%s\n' "$line" >> "$guest_log"
+        ;;
+      ARTEX_WARN\|*)
+        IFS='|' read -r _ f1 <<< "$line" || true
+        stage_warn "$f1"
+        printf '%s\n' "$line" >> "$guest_log"
+        ;;
+      ARTEX_EXIT\|*)
+        # Exit marker appended by the remote subshell after limactl returns;
+        # reading it in the stream avoids a race with the process substitution.
+        guest_rc="${line#ARTEX_EXIT|}"
+        ;;
+      *)
+        printf '%s\n' "$line" >> "$guest_log"
+        if [ "$VERBOSE" = "1" ] && [ -n "$line" ]; then
+          printf '    %s\n' "$line" >&2
+        fi
+        ;;
+    esac
+  done < <( _rc=0; limactl shell --tty=false "$VM_NAME" bash -c "$cmd" 2>&1 || _rc=$?; printf 'ARTEX_EXIT|%s\n' "$_rc" )
+
+  rc="${guest_rc:-1}"
+
+  if [ "$saw_fail" = "1" ]; then
+    stage_fail "$GUEST_FAIL_STAGE" "$GUEST_FAIL_MSG" "$GUEST_FAIL_RECOVERY"
+  fi
+  if [ "$rc" != "0" ]; then
+    stage_fail "Guest bootstrap" "the bootstrap inside VM '$VM_NAME' exited with code $rc without a structured failure (log: $guest_log)" \
+      "rerun ./artex start --verbose; inspect $guest_log; then run ./artex doctor"
+  fi
+}
+
+host_readiness(){
+  local timeout="${ARTEX_HOST_READY_TIMEOUT:-45}" poll="${ARTEX_HOST_READY_POLL:-1}"
+  local deadline body="" listeners addr bad=0
+  case "$timeout" in ''|*[!0-9]*) timeout=45 ;; esac
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    body="$(curl -fsS --max-time 3 "$GUEST_URL/api/ready" 2>/dev/null || true)"
+    if printf '%s' "$body" | grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
+      break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      stage_fail "Application readiness" "$GUEST_URL/api/ready did not report ready from the host within ${timeout}s" \
+        "./artex logs artex; ./artex doctor; rerun ./artex start when the cause is fixed"
+    fi
+    sleep "$poll"
+  done
+  if command -v lsof >/dev/null 2>&1; then
+    listeners="$(lsof -nP -iTCP:8787 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $9}' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)"
+    if [ -n "$listeners" ]; then
+      for addr in $listeners; do
+        case "$addr" in
+          127.0.0.1:8787|"[::1]":8787) ;;
+          *) bad=1 ;;
+        esac
+      done
+      if [ "$bad" = "1" ]; then
+        stage_fail "Application readiness" "port 8787 is listening beyond loopback ($listeners)" \
+          "check ARTEX_BIND_ADDR in ~/artex/.env inside the VM (127.0.0.1 is expected) and stop whatever binds 8787 elsewhere; rerun ./artex doctor"
+      fi
+    fi
+  fi
+  stage_ok "Application readiness" "$GUEST_URL/api/ready -> ready (verified from host)"
+}
+
+# do_start [--rebuild|--restart] — the shared start/update/restart pipeline.
+do_start(){
+  local flags="${1:-}" before status
+  acquire_host_lock
+  host_preflight
+  stage_ok "System requirements" "$(preflight_detail)"
+
+  # Size the default VM memory to the host: 16 GiB hosts get the 6 GiB default,
+  # hosts with 8-11 GiB get 4 GiB. An explicit ARTEX_VM_MEMORY_GIB always wins.
+  if [ -z "${ARTEX_VM_MEMORY_GIB:-}" ] && [ "$HOST_MEM_GIB" -gt 0 ] && [ "$HOST_MEM_GIB" -lt 12 ]; then
+    export ARTEX_VM_MEMORY_GIB=4
+  fi
+
+  before="$(vm_status)"
+  if [ "$before" = "Running" ]; then
+    check_host_ports yes
+  else
+    check_host_ports no
+  fi
+
+  ensure_vm
+  check_host_ports yes
+  sync_checkout
+  vm_build_identity
+  run_guest_bootstrap "$flags"
+  host_readiness
+  printf 'ARTEX is ready. %s\n' "$GUEST_URL"
+}
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+require_no_args(){
+  local cmd="$1"
+  shift
+  if [ $# -gt 0 ]; then
+    usage_error "$cmd does not take arguments: $*"
+  fi
+}
+
+cmd_start(){ require_no_args start "$@"; do_start ""; }
+
+cmd_restart(){ require_no_args restart "$@"; do_start "--restart"; }
+
+cmd_update(){ require_no_args update "$@"; do_start "--rebuild"; }
+
+cmd_stop(){
+  require_no_args stop "$@"
+  local status
+  acquire_host_lock
+  status="$(vm_status)"
+  case "$status" in
+    absent)
+      stage_ok "Stop" "VM $VM_NAME does not exist; nothing is running"
+      printf 'ARTEX is stopped. Run ./artex start to install and start it.\n'
+      return 0 ;;
+    Running) ;;
+    *)
+      stage_ok "Stop" "VM $VM_NAME is already stopped (status: $status); data, volumes and secrets are kept"
+      printf 'ARTEX is stopped. Run ./artex start to start it again.\n'
+      return 0 ;;
+  esac
+
+  progress "Stopping ARTEX services inside $VM_NAME (volumes and data are kept)"
+  if ! run_logged "$HOST_LOG_DIR/stop-services.log" \
+      limactl shell --tty=false "$VM_NAME" bash -c "cd $(artex_shq "$GUEST_DIR") && docker compose stop"; then
+    stage_fail "Stop" "stopping the ARTEX services inside VM '$VM_NAME' failed (log: $HOST_LOG_DIR/stop-services.log)" \
+      "inspect $HOST_LOG_DIR/stop-services.log; retry ./artex stop; the VM was left running so nothing is lost"
+  fi
+  progress "Stopping Lima VM $VM_NAME"
+  if ! run_logged "$HOST_LOG_DIR/stop-vm.log" limactl stop "$VM_NAME"; then
+    stage_fail "Isolated VM" "stopping Lima VM '$VM_NAME' failed (log: $HOST_LOG_DIR/stop-vm.log)" \
+      "retry ./artex stop or run: limactl stop $VM_NAME; if it is stuck: limactl stop --force $VM_NAME"
+  fi
+  stage_ok "Stop" "services and VM $VM_NAME stopped; volumes, data and secrets are kept"
+  printf 'ARTEX is stopped. Run ./artex start to start it again.\n'
+}
+
+cmd_status(){
+  require_no_args status "$@"
+  local status out rc=0 body
+  status="$(vm_status)"
+  printf 'VM: %s (%s)\n' "$VM_NAME" "$status"
+  if [ "$status" != "Running" ]; then
+    printf 'ARTEX: not running (run ./artex start)\n'
+    return 0
+  fi
+  out="$(limactl shell --tty=false "$VM_NAME" bash -c "cd $(artex_shq "$GUEST_DIR") && docker compose ps" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s[FAIL]%s Services: could not list containers inside VM %s\n' "$C_FAIL" "$C_RESET" "$VM_NAME" >&2
+    printf '       stage: Status\n       recovery: run ./artex start (or ./artex doctor); detail: %s\n' "$(printf '%s' "$out" | head -n 1)" >&2
+    return 1
+  fi
+  printf 'Services:\n%s\n' "$(printf '%s' "$out" | sed 's/^/  /')"
+  body="$(curl -fsS --max-time 3 "$GUEST_URL/api/ready" 2>/dev/null || true)"
+  if printf '%s' "$body" | grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
+    printf 'Readiness: ready (%s/api/ready -> %s)\n' "$GUEST_URL" "$body"
+  else
+    printf 'Readiness: not ready (%s/api/ready is not answering with ready:true)\n' "$GUEST_URL"
+  fi
+}
+
+cmd_logs(){
+  local follow=0 tail_n=100 build_log=0 service="" arg
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      -f|--follow) follow=1; shift ;;
+      --tail)
+        [ $# -ge 2 ] || usage_error "logs --tail needs a number"
+        tail_n="$2"; shift 2 ;;
+      --tail=*)
+        tail_n="${arg#--tail=}"; shift ;;
+      --build) build_log=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) usage_error "unknown logs option: $arg" ;;
+      *)
+        if [ -n "$service" ]; then usage_error "logs accepts at most one service"; fi
+        service="$arg"; shift ;;
+    esac
+  done
+  if ! artex_is_uint "$tail_n" || [ "$tail_n" -lt 1 ] || [ "$tail_n" -gt 100000 ]; then
+    usage_error "logs --tail must be an integer between 1 and 100000"
+  fi
+  if [ -n "$service" ]; then
+    case "$service" in
+      postgres|artex|artex-runner|artex-worker|artex-egress-proxy) ;;
+      *) usage_error "unknown service: $service (expected postgres, artex, artex-runner, artex-worker or artex-egress-proxy)" ;;
+    esac
+  fi
+  if [ "$build_log" = "1" ]; then
+    if [ "$follow" = "1" ] || [ -n "$service" ]; then
+      usage_error "logs --build cannot be combined with --follow or a service name"
+    fi
+    local status
+    status="$(vm_status)"
+    if [ "$status" != "Running" ]; then
+      stage_fail "Logs" "VM '$VM_NAME' is not running" "start ARTEX (./artex start) or run: limactl shell $VM_NAME tail -n 80 ~/.artex/logs/build.log"
+    fi
+    limactl shell --tty=false "$VM_NAME" bash -c 'tail -n 200 ~/.artex/logs/build.log 2>/dev/null || echo "no build log in ~/.artex/logs/build.log"'
+    return 0
+  fi
+  local status
+  status="$(vm_status)"
+  if [ "$status" != "Running" ]; then
+    stage_fail "Logs" "VM '$VM_NAME' is not running" "start ARTEX with ./artex start and retry"
+  fi
+  # Arguments are validated: numeric tail, fixed service names, literal flags.
+  local remote
+  remote="cd $(artex_shq "$GUEST_DIR") && docker compose logs --tail=$tail_n"
+  if [ "$follow" = "1" ]; then remote="$remote --follow"; fi
+  if [ -n "$service" ]; then remote="$remote $service"; fi
+  exec limactl shell --tty=false "$VM_NAME" bash -c "$remote"
+}
+
+cmd_backup(){
+  local with_data=0 keep="" arg remote out rc=0
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      --with-data) with_data=1; shift ;;
+      --keep)
+        [ $# -ge 2 ] || usage_error "backup --keep needs a number"
+        keep="$2"; shift 2 ;;
+      --keep=*)
+        keep="${arg#--keep=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_error "unknown backup argument: $arg" ;;
+    esac
+  done
+  if [ -n "$keep" ]; then
+    if ! artex_is_uint "$keep" || [ "$keep" -lt 1 ] || [ "$keep" -gt 3650 ]; then
+      usage_error "backup --keep must be an integer between 1 and 3650"
+    fi
+  fi
+  local status
+  status="$(vm_status)"
+  if [ "$status" != "Running" ]; then
+    stage_fail "Backup" "VM '$VM_NAME' is not running" "start ARTEX with ./artex start, then run ./artex backup"
+  fi
+  remote="cd $(artex_shq "$GUEST_DIR") && ./scripts/backup.sh"
+  if [ "$with_data" = "1" ]; then remote="$remote --with-data"; fi
+  if [ -n "$keep" ]; then remote="$remote --keep $keep"; fi
+  progress "Running backup inside $VM_NAME (stored under ~/artex/backups in the VM)"
+  out="$(limactl shell --tty=false "$VM_NAME" bash -c "$remote" 2>&1)" || rc=$?
+  if [ -n "$out" ]; then printf '%s\n' "$out"; fi
+  if [ "$rc" -ne 0 ]; then
+    stage_fail "Backup" "scripts/backup.sh inside the VM failed (exit $rc)" \
+      "./artex logs postgres; ./artex doctor; retry ./artex backup"
+  fi
+  stage_ok "Backup" "complete; archives are inside $VM_NAME under ~/artex/backups (mode 0600)"
+  printf 'Copy backups out with: limactl shell %s tar -C /home/artex/artex -cf - backups | tar -C <host-dir> -xf -\n' "$VM_NAME"
+}
+
+# Guest doctor prints ARTEX_CHECK|STATUS|LABEL|DETAIL|RECOVERY lines.
+cmd_doctor(){
+  require_no_args doctor "$@"
+  local problems=0 warnings=0 oks=0
+  local net_os net_arch cpus mem_bytes free_kib lima_ver status
+  local out line st label detail recovery mounts listeners addr port bad cmd pid
+  local saw_check=0 rc=0
+
+  check_ok(){ oks=$((oks + 1)); stage_ok "$1" "$2"; }
+  check_warn(){ warnings=$((warnings + 1)); if [ -n "${2:-}" ]; then stage_warn "$1: $2"; else stage_warn "$1"; fi; }
+  check_fail(){ problems=$((problems + 1)); printf '%s[FAIL]%s %s%s\n' "$C_FAIL" "$C_RESET" "${2:+$2: }" "$1" >&2; if [ -n "${3:-}" ]; then printf '       recovery: %s\n' "$3" >&2; fi; }
+
+  net_os="$(uname -s 2>/dev/null || true)"
+  net_arch="$(uname -m 2>/dev/null || true)"
+  case "$net_os" in
+    Darwin|Linux) check_ok "Host" "$net_os $net_arch" ;;
+    *) check_fail "unsupported operating system ${net_os:-unknown}" "Host" "use macOS 13.5+ or Linux with Lima" ;;
+  esac
+  cpus="$(artex_cpu_count)"
+  mem_bytes="$(artex_mem_bytes)"
+  free_kib="$(artex_free_kib "$REPO_DIR" || true)"
+  local min_cpus="${ARTEX_MIN_HOST_CPUS:-2}" min_mem="${ARTEX_MIN_HOST_MEM_GIB:-8}" min_disk="${ARTEX_MIN_HOST_DISK_GIB:-15}"
+  if artex_is_uint "$cpus" && [ "$cpus" -ge "$min_cpus" ]; then check_ok "CPU" "$cpus logical CPUs"; else check_fail "need at least $min_cpus logical CPUs" "CPU" "use a host with at least ${min_cpus} CPUs"; fi
+  if artex_is_uint "$mem_bytes"; then
+    HOST_MEM_GIB=$((mem_bytes / 1073741824))
+    if [ "$HOST_MEM_GIB" -ge "$min_mem" ]; then check_ok "Memory" "$HOST_MEM_GIB GiB RAM"; else check_fail "need at least $min_mem GiB RAM" "Memory" "use a host with at least ${min_mem} GiB RAM"; fi
+  else
+    check_warn "Memory" "could not detect host RAM"
+  fi
+  if artex_is_uint "$free_kib"; then
+    if [ "$free_kib" -ge $((min_disk * 1024 * 1024)) ]; then check_ok "Disk" "$((free_kib / 1048576)) GiB free"; else check_fail "need at least $min_disk GiB free" "Disk" "free disk space under ~/.lima"; fi
+  else
+    check_warn "Disk" "could not detect free disk space"
+  fi
+
+  if command -v limactl >/dev/null 2>&1; then
+    lima_ver="$(limactl --version 2>/dev/null | awk 'NF {v=$NF} END {print v}' || true)"
+    check_ok "Lima" "limactl ${lima_ver:-installed}"
+  else
+    check_fail "limactl is not installed" "Lima" "install Lima: brew install lima (macOS) or https://lima-vm.io/docs/installation/ (Linux)"
+  fi
+  if command -v curl >/dev/null 2>&1; then check_ok "curl" "available"; else check_fail "curl is not installed" "curl" "install curl and rerun ./artex doctor"; fi
+  if command -v lsof >/dev/null 2>&1; then check_ok "lsof" "available"; else check_warn "lsof" "not installed; port conflict and loopback checks are skipped"; fi
+
+  if [ -e "$REPO_DIR/.env" ]; then
+    check_warn "Secrets" "a .env exists in the host checkout; ./artex never reads or uses it (secrets live only inside the VM)"
+  fi
+
+  if [ ! -e "$REPO_DIR/scripts/artex-vm.sh" ]; then
+    check_fail "scripts/artex-vm.sh is missing from this checkout" "Checkout" "restore the checkout (git status)"
+  fi
+
+  # Host listeners: report conflicts and non-loopback exposure.
+  if command -v lsof >/dev/null 2>&1; then
+    for port in 8787 8788; do
+      out="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $1 "\t" $2 "\t" $9}' || true)"
+      if [ -z "$out" ]; then
+        check_ok "Port $port" "no listener on the host"
+        continue
+      fi
+      bad=0
+      while IFS=$'\t' read -r cmd pid addr; do
+        [ -n "${addr:-}" ] || continue
+        case "$addr" in
+          127.0.0.1:"$port"|"[::1]":"$port"|localhost:"$port") ;;
+          *) bad=1 ;;
+        esac
+        if [ "$cmd" != "limactl" ]; then bad=1; fi
+      done <<EOF
+$out
+EOF
+      if [ "$bad" = "0" ]; then check_ok "Port $port" "loopback forward by limactl ($out)"; else check_fail "port $port is held by an unexpected or non-loopback listener ($out)" "Port $port" "stop the conflicting process or keep ARTEX on loopback; rerun ./artex doctor"; fi
+    done
+  fi
+
+  if ! command -v limactl >/dev/null 2>&1; then
+    printf '\ndoctor: %d ok, %d warning(s), %d failure(s)\n' "$oks" "$warnings" "$problems"
+    [ "$problems" -eq 0 ]
+    return 0
+  fi
+  status="$(vm_status)"
+  case "$status" in
+    absent)
+      check_fail "VM '$VM_NAME' does not exist yet" "Isolated VM" "run ./artex start (creates the VM and installs Docker inside it)"
+      printf '\ndoctor: %d ok, %d warning(s), %d failure(s)\n' "$oks" "$warnings" "$problems"
+      [ "$problems" -eq 0 ]
+      return 0 ;;
+    Running)
+      check_ok "VM $VM_NAME" "running" ;;
+    *)
+      check_warn "Isolated VM" "VM $VM_NAME is not running (status: $status)"
+      printf '\ndoctor: %d ok, %d warning(s), %d failure(s)\n' "$oks" "$warnings" "$problems"
+      if [ "$problems" -gt 0 ]; then return 1; fi
+      return 0 ;;
+  esac
+
+  mounts="$(limactl shell --tty=false "$VM_NAME" bash -c 'findmnt -rn -t 9p,virtiofs,sshfs -o TARGET 2>/dev/null | tr "\n" " "' 2>/dev/null | sed 's/ *$//' || true)"
+  if [ -z "$mounts" ]; then
+    check_ok "VM isolation" "no host mounts (9p/virtiofs/sshfs) inside the VM"
+  else
+    check_fail "host directories are mounted inside the VM: $mounts" "VM isolation" "recreate the VM with 'mounts: []' (docs/hardening/DOCKER_SOCKET_ISOLATION.md)"
+  fi
+
+  if ! limactl shell --tty=false "$VM_NAME" bash -c "test -f $(artex_shq "$GUEST_DIR")/scripts/artex-doctor-guest.sh" >/dev/null 2>&1; then
+    check_fail "ARTEX is not initialised inside the VM yet" "Guest checks" "run ./artex start"
+  else
+    local doctor_cmd
+    doctor_cmd="cd $(artex_shq "$GUEST_DIR") && ./scripts/artex-doctor-guest.sh --protocol"
+    local doctor_rc=""
+    while IFS= read -r line; do
+      case "$line" in
+        ARTEX_CHECK\|*)
+          IFS='|' read -r _ st label detail recovery <<< "$line" || true
+          saw_check=1
+          case "$st" in
+            OK) check_ok "$label" "$detail" ;;
+            WARN) check_warn "$label" "$detail" ;;
+            FAIL) check_fail "$detail" "$label" "$recovery" ;;
+            *) : ;;
+          esac ;;
+        ARTEX_DOCTOR_RC\|*)
+          doctor_rc="${line#ARTEX_DOCTOR_RC|}" ;;
+        *)
+          if [ "$VERBOSE" = "1" ] && [ -n "$line" ]; then printf '    %s\n' "$line" >&2; fi ;;
+      esac
+    done < <( _rc=0; limactl shell --tty=false "$VM_NAME" bash -c "$doctor_cmd" 2>&1 || _rc=$?; printf 'ARTEX_DOCTOR_RC|%s\n' "$_rc" )
+    rc="${doctor_rc:-1}"
+    if [ "$saw_check" = "0" ]; then
+      check_fail "guest doctor produced no checks (exit $rc)" "Guest checks" "rerun ./artex start to refresh the checkout in the VM, then ./artex doctor --verbose"
+    fi
+  fi
+
+  # Host-side readiness is checked only when the guest checks ran; if the stack
+  # is stopped the guest checks already report that.
+  local body
+  body="$(curl -fsS --max-time 3 "$GUEST_URL/api/ready" 2>/dev/null || true)"
+  if printf '%s' "$body" | grep -Eq '"ready"[[:space:]]*:[[:space:]]*true'; then
+    check_ok "Application readiness" "$GUEST_URL/api/ready -> ready (from host)"
+  else
+    check_fail "ARTEX is not reachable/ready from the host at $GUEST_URL/api/ready" "Application readiness" "run ./artex start; if it persists: ./artex logs artex"
+  fi
+
+  printf '\ndoctor: %d ok, %d warning(s), %d failure(s)\n' "$oks" "$warnings" "$problems"
+  if [ "$problems" -gt 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --verbose) VERBOSE=1 ;;
+    --no-color) NO_COLOR_FLAG=1 ;;
+    *) ARGS=("${ARGS[@]+"${ARGS[@]}"}" "$arg") ;;
+  esac
+done
+
+case "$VM_NAME" in
+  ''|*[!a-z0-9-]*|-*)
+    printf 'artex: ARTEX_VM_NAME must match [a-z][a-z0-9-]* (got %s)\n' "$VM_NAME" >&2
+    exit 2 ;;
+esac
+case "$VM_NAME" in
+  [a-z]*) ;;
+  *) printf 'artex: ARTEX_VM_NAME must start with a lowercase letter (got %s)\n' "$VM_NAME" >&2; exit 2 ;;
+esac
+export ARTEX_VM_NAME="$VM_NAME"
+
+setup_colors
+
+if [ "${#ARGS[@]}" -gt 0 ]; then
+  set -- "${ARGS[@]}"
+else
+  set --
+fi
+CMD="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$CMD" in
+  start)   cmd_start "$@" ;;
+  stop)    cmd_stop "$@" ;;
+  restart) cmd_restart "$@" ;;
+  status)  cmd_status "$@" ;;
+  doctor)  cmd_doctor "$@" ;;
+  logs)    cmd_logs "$@" ;;
+  update)  cmd_update "$@" ;;
+  backup)  cmd_backup "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage_error "unknown command: $CMD" ;;
+esac
