@@ -402,7 +402,7 @@ check "guest Application readiness line is not trusted blindly" out_not "[OK] Ap
 check "Application readiness verified from host" out_has "[OK] Application readiness (http://127.0.0.1:8787/api/ready -> ready (verified from host))"
 check "final banner is exact" out_has "ARTEX is ready. http://127.0.0.1:8787"
 check "progress block is in the expected stage order" bash -c 'grep "^\[OK\]" "'"$OUT"'" | awk "{print \$2}" | tr "\n" ";" | grep -qx "System;Isolated;Source;Runtime;Secrets;Container;Services;Application;"'
-check "bootstrap called with --protocol and no rebuild/restart flags" bash -c 'grep -qE "artex-bootstrap.sh --protocol\x27?\$" "'"$CASE"'/stub/limactl.log" && ! grep -q -- "--rebuild" "'"$CASE"'/stub/limactl.log" && ! grep -q -- "--restart" "'"$CASE"'/stub/limactl.log"'
+check "bootstrap called with --protocol and no rebuild/restart flags" bash -c 'grep -qE "artex-bootstrap.sh --protocol[[:punct:]]?\$" "'"$CASE"'/stub/limactl.log" && ! grep -q -- "--rebuild" "'"$CASE"'/stub/limactl.log" && ! grep -q -- "--restart" "'"$CASE"'/stub/limactl.log"'
 check "sync copies into the guest checkout" bash -c 'grep -qx "copy" "'"$CASE"'/stub/vm.log"'
 check "VM is never created or destroyed on an existing running VM" bash -c '! grep -qE "^(create|destroy) " "'"$CASE"'/stub/vm.log"'
 check "host checkout never receives a .env" test ! -e "$CASE/checkout/.env"
