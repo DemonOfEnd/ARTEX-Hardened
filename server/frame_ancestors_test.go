@@ -113,7 +113,7 @@ func TestFrameAncestorsConfiguredReplacesSelfOnlyHeaders(t *testing.T) {
 		if got := header.Get("X-Frame-Options"); got != "" {
 			t.Errorf("%s: X-Frame-Options = %q, want absent when origins are configured", path, got)
 		}
-		want := "frame-ancestors https://console.example.com http://localhost:5173; img-src 'self' data: blob:"
+		want := "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors https://console.example.com http://localhost:5173"
 		if got := header.Get("Content-Security-Policy"); got != want {
 			t.Errorf("%s: CSP = %q, want %q", path, got, want)
 		}

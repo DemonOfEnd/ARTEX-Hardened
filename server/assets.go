@@ -524,6 +524,10 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
+	if req.Assets == nil {
+		writeErr(w, 400, "assets is required")
+		return
+	}
 	as := s.assetStore()
 	if as == nil {
 		writeErr(w, 503, "database unavailable")
@@ -539,8 +543,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		Index int    `json:"index"`
 		Error string `json:"error"`
 	}
-	var results []result
-	var errs []errEntry
+	results := []result{}
+	errs := []errEntry{}
 
 	for i, a := range req.Assets {
 		var id int64

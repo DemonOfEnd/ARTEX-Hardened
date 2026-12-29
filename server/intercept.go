@@ -743,16 +743,19 @@ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) 
 // the intercept rule system.
 func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		EnabledTools []string `json:"enabled_tools"`
+		EnabledTools *[]string `json:"enabled_tools"`
 	}
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// Missing null/omitted field must not silently disable enforcement for every
+	// tool: an operator who wants no intercepted tools sends an explicit [].
 	if req.EnabledTools == nil {
-		req.EnabledTools = []string{}
+		writeErr(w, 400, "enabled_tools is required (use [] to disable interception for all tools)")
+		return
 	}
-	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
+	if err := s.m.interceptor.SetEnabledTools(*req.EnabledTools); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

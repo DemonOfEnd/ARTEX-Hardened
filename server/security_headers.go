@@ -28,9 +28,12 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			// The API is JSON, but a proxied error page must still not be framed.
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 		}
-		// img-src keeps the browser from fetching images off-origin: Markdown from agent
-		// and target text could otherwise beacon data out with an image URL.
-		h.Set("Content-Security-Policy", "frame-ancestors "+frameAncestors+"; img-src 'self' data: blob:")
+		// A full policy limits where scripts, connections, frames and images may go.
+		// 'unsafe-inline' is required for Next.js's inline bootstrap/hydration data
+		// and React inline styles; it does not allow off-origin scripts or fetches.
+		// img-src keeps Markdown from agent and target text from beaconing data out;
+		// connect-src keeps an injected script from exfiltrating over fetch/WebSocket.
+		h.Set("Content-Security-Policy", contentSecurityPolicy(frameAncestors))
 		if s.isHTTPS(r) {
 			// Ignored by browsers over plain HTTP, so it only takes effect behind
 			// the TLS-terminating proxy this deployment is documented to use.
@@ -38,6 +41,21 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// contentSecurityPolicy builds the shared policy for API and console responses.
+// frameAncestors is either 'self' or the validated configured parent origins.
+func contentSecurityPolicy(frameAncestors string) string {
+	return "default-src 'self'; " +
+		"script-src 'self' 'unsafe-inline'; " +
+		"style-src 'self' 'unsafe-inline'; " +
+		"img-src 'self' data: blob:; " +
+		"font-src 'self' data:; " +
+		"connect-src 'self'; " +
+		"object-src 'none'; " +
+		"base-uri 'self'; " +
+		"form-action 'self'; " +
+		"frame-ancestors " + frameAncestors
 }
 
 // consoleHeaders applies the headers that only make sense on documents, on top of
