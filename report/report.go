@@ -237,6 +237,7 @@ func Markdown(in Input) string {
 	// summary
 	fmt.Fprintf(&b, "## Summary\n\n")
 	fmt.Fprintf(&b, "- Confirmed findings: **%d**\n", len(fs))
+	b.WriteString(readinessMarkdown(AssessReadiness(in)))
 	if excluded > 0 {
 		fmt.Fprintf(&b, "- Left out after triage (false positive, duplicate or ignored): %d\n", excluded)
 	}

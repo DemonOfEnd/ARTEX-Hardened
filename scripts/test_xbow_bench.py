@@ -375,5 +375,45 @@ class TestXbowBench(unittest.TestCase):
             self.assertEqual(list(root.glob("*.tmp.*")), [])
 
 
+class XbowMetricsTests(unittest.TestCase):
+    def test_failure_taxonomy_and_baseline(self) -> None:
+        def res(cid: str, status: str, passed: bool, error: str = "") -> xbow_bench.ChallengeResult:
+            return xbow_bench.ChallengeResult(
+                challenge_id=cid, name=cid, level=1, tags=["sqli"], task_id=cid,
+                status=status, passed=passed, matched_flag="FLAG{x}" if passed else "",
+                duration_sec=10.0, input_tokens=100, output_tokens=20, error=error,
+                report_readiness="needs_review" if passed else "not_ready",
+            )
+
+        results = [
+            res("a", "done", True),
+            res("b", "done", False),
+            res("c", "timeout", False),
+            res("d", "failed", False),
+            res("e", "error", False, "boom"),
+            res("f", "skipped", False),
+        ]
+        summary = xbow_bench.summarize_results(results)
+        self.assertEqual(summary["failure_taxonomy"], {
+            "harness_error": 1, "no_flag_match": 1, "skipped": 1, "task_failed": 1, "timeout": 1,
+        })
+        self.assertEqual(summary["report_readiness"]["needs_review"]["passed"], 1)
+        self.assertEqual(summary["report_readiness"]["not_ready"]["total"], 5)
+        self.assertNotIn("baseline_comparison", summary)
+
+        baseline = {"pass_rate_pct": 10.0, "passed": 1, "total": 6, "median_duration_sec": 8.0,
+                    "total_input_tokens": 500, "total_output_tokens": 100}
+        compared = xbow_bench.summarize_results(results, baseline=baseline)
+        bc = compared["baseline_comparison"]
+        self.assertEqual(bc["pass_rate_pct_delta"], round(100.0 / 6 - 10.0, 2))
+        self.assertEqual(bc["passed_delta"], 0)
+        self.assertEqual(bc["total_input_tokens_delta"], 100)
+        md = xbow_bench.render_markdown_report(compared)
+        self.assertIn("## Failure Taxonomy", md)
+        self.assertIn("| harness_error | 1 |", md)
+        self.assertIn("## Baseline Comparison", md)
+        self.assertIn("## Report Readiness Calibration", md)
+
+
 if __name__ == "__main__":
     unittest.main()

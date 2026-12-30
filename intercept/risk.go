@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"encoding/json"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -169,4 +170,40 @@ func scoreShell(cmd string) RiskReport {
 func riskReport(score int, reasons []string) RiskReport {
 	score = min(score, riskMax)
 	return RiskReport{Score: score, Level: riskLevel(score), Reasons: reasons}
+}
+
+// TurboMaxRiskEnv bounds which risk levels Turbo may auto-accept. Values:
+// "high" (default, historical accept-all), "medium" (low+medium), "low", or
+// "none"/"off" (never auto-accept; every ask waits for an operator). Any
+// unrecognized value falls back to "high" to preserve existing deployments.
+const TurboMaxRiskEnv = "ARTEX_TURBO_MAX_RISK"
+
+func turboMaxRiskPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(TurboMaxRiskEnv))) {
+	case "", "high":
+		return "high"
+	case "medium":
+		return "medium"
+	case "low":
+		return "low"
+	case "none", "off", "never", "disabled":
+		return "none"
+	}
+	return "high"
+}
+
+// turboRiskAllowed reports whether a call at level may be auto-accepted under
+// policy. policy is the normalized value from turboMaxRiskPolicy.
+func turboRiskAllowed(tool string, input []byte, policy string) bool {
+	level := ScoreRisk(tool, input).Level
+	switch policy {
+	case "none":
+		return false
+	case "low":
+		return level == "low"
+	case "medium":
+		return level == "low" || level == "medium"
+	default:
+		return true
+	}
 }

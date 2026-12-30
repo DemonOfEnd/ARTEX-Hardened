@@ -1606,6 +1606,22 @@ func (i *Interceptor) turboAccept(pendingID int64) error {
 	if !covers {
 		return db.ErrTurboNotApplied
 	}
+	// Risk-oriented auto-approval policy: Turbo may be capped below "high" by
+	// ARTEX_TURBO_MAX_RISK. Default (unset/high) preserves the historical
+	// accept-all Turbo behavior; low/medium/none leave riskier asks waiting for
+	// an operator. A row that cannot be read is never auto-accepted.
+	if policy := turboMaxRiskPolicy(); policy != "high" {
+		row, err := i.db.GetInterceptPending(pendingID)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return ErrAlreadyDecided
+		}
+		if !turboRiskAllowed(row.ToolName, row.ToolInput, policy) {
+			return db.ErrTurboNotApplied
+		}
+	}
 	return i.decide(pendingID, true, true, "", "", nil)
 }
 

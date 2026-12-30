@@ -265,6 +265,12 @@ Workers can also **search each other's execution traces** (`search_all_worker_tr
 message, a response snippet, a hidden parameter) are still reusable by the next worker, while each
 worker remains confined to the intent it claimed.
 
+To avoid replanning the same dead end, every planner round carries an **attempt digest**
+(`attempt_digest`) of recent finished intents grouped by normalized direction. A direction attempted
+at least twice without yielding any fact or finding is marked `no_progress`, and the planner is
+instructed not to dispatch it again as written unless it can cite new evidence. Coverage-mode
+planners also get a per-risk-class **coverage matrix** (open/total cells) alongside the frontier.
+
 ---
 
 ## Features
@@ -332,7 +338,11 @@ worker remains confined to the intent it claimed.
   version/conditions, records `Still reproducible / Fixed / Cannot confirm`, and can move the
   finding to `Fixed` automatically. Original evidence and reports are preserved.
 - **Reports and exports**: findings, evidence and task archives, with traffic snapshots kept
-  encrypted at rest.
+  encrypted at rest. The Markdown task report opens its summary with a deterministic
+  **Report readiness** line (`ready`, `needs_review`, or `not_ready`) derived from the same proof
+  data it prints: unverified findings, findings with no bound traffic, stale detailed reports,
+  missing quality records, incomplete coverage and untested cells are named as reasons instead of
+  being hidden. `GET /api/report` and the exports keep every honest gap visible.
 
 ### Control without slowing down
 
@@ -365,6 +375,10 @@ worker remains confined to the intent it claimed.
   approvals of persistent changes (custom tools, MCP servers, skills).
   Switching Turbo off stops further automatic decisions; the recorded ones and their pins stay
   until revoked. Each switch is recorded in the task's activity history like a gate flip.
+  Set `ARTEX_TURBO_MAX_RISK=medium|low|none` to stop Turbo from auto-accepting riskier calls:
+  each pending call is scored by the deterministic risk estimator (shell, file and HTTP signals),
+  and calls above the cap wait for a human. The default `high` preserves accept-all Turbo
+  behavior; `none` disables automatic acceptance while keeping the rest of Turbo's semantics.
 - **Budgets**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a whole task (planner and
   workers); `ARTEX_INTENT_BUDGET_TOKENS` / `ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Near the
   limit the task enters a forced wrap-up; a worker is not started when the remaining budget cannot
@@ -1085,6 +1099,15 @@ content before sharing.
 
 See [Reviewing a published vulnerability advisory](docs/operator-advisory-review.md) for the
 CVE and GHSA review workflow.
+
+### Health and component status
+
+`GET /api/ready` is the unauthenticated readiness probe (PostgreSQL reachability only).
+`GET /api/health` answers `{"ok":true}` without a token; a signed-in operator additionally gets the
+service version, build info, isolation status, and a `components` object with safe states for
+`database` (`ok`/`unavailable`/`not_configured`), `sandbox`, `egress_guard`
+(`enforce`/`off`), and `isolation`. It never exposes credentials, addresses or raw environment
+values.
 
 ### Disk usage and cleanup
 

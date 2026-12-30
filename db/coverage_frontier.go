@@ -211,6 +211,22 @@ type CoverageFrontierReport struct {
 	MaxEpochs           int `json:"max_epochs,omitempty"`
 	LateOpenCount       int `json:"late_open_count,omitempty"`
 	LateStaticOpenCount int `json:"late_static_open_count,omitempty"`
+
+	// RiskMatrix is the risk-area x state coverage matrix: one row per risk
+	// class present in the frontier or configured for the task, sorted by
+	// risk_area. It makes blind spots visible per class instead of only as a
+	// flat list of open cells.
+	RiskMatrix []RiskMatrixRow `json:"risk_matrix,omitempty"`
+}
+
+// RiskMatrixRow is one risk-area row of the coverage matrix. Open is the count
+// of cells still in untested/running state (including device-required ones;
+// State counts carry the full breakdown).
+type RiskMatrixRow struct {
+	RiskArea string         `json:"risk_area"`
+	Total    int            `json:"total"`
+	Open     int            `json:"open"`
+	Counts   map[string]int `json:"counts,omitempty"`
 }
 
 // BlockingOpenCount is the number of open cells that gate completion in the
@@ -322,6 +338,35 @@ func BuildFrontierSummary(mode, profile string, riskClasses []string, cells []Fr
 			}
 		}
 	}
+	// Build the risk-area matrix before sorting open cells; classes configured
+	// for the task appear even when the frontier has no cell for them yet.
+	matrixBy := map[string]*RiskMatrixRow{}
+	matrixOrder := make([]string, 0)
+	rowFor := func(area string) *RiskMatrixRow {
+		if r := matrixBy[area]; r != nil {
+			return r
+		}
+		r := &RiskMatrixRow{RiskArea: area, Counts: map[string]int{}}
+		matrixBy[area] = r
+		matrixOrder = append(matrixOrder, area)
+		return r
+	}
+	for _, area := range riskClasses {
+		rowFor(area)
+	}
+	for _, c := range cells {
+		r := rowFor(c.RiskArea)
+		r.Total++
+		r.Counts[c.State]++
+		if c.State == FrontierStateUntested || c.State == FrontierStateRunning {
+			r.Open++
+		}
+	}
+	sort.Strings(matrixOrder)
+	matrix := make([]RiskMatrixRow, 0, len(matrixOrder))
+	for _, area := range matrixOrder {
+		matrix = append(matrix, *matrixBy[area])
+	}
 	sort.Slice(open, func(i, j int) bool {
 		// Prioritize static-closable before device-required so untested device cells
 		// never evict blocking running static cells from TopUncovered; then untested
@@ -372,6 +417,7 @@ func BuildFrontierSummary(mode, profile string, riskClasses []string, cells []Fr
 
 		LateOpenCount:       lateOpen,
 		LateStaticOpenCount: lateStatic,
+		RiskMatrix:          matrix,
 	}
 }
 

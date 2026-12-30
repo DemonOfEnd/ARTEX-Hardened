@@ -128,3 +128,34 @@ func TestRiskLevelThresholds(t *testing.T) {
 		}
 	}
 }
+
+func TestTurboRiskPolicy(t *testing.T) {
+	low := []byte(`{"command":"ls -la /tmp"}`)
+	med := []byte(`{"file_path":"/tmp/report.txt"}`)
+	high := []byte(`{"command":"rm -rf /tmp/x"}`)
+	cases := []struct {
+		policy   string
+		tool     string
+		input    []byte
+		expected bool
+	}{
+		{"high", "Bash", high, true},
+		{"medium", "Bash", high, false},
+		{"medium", "Write", med, true},
+		{"medium", "Bash", low, true},
+		{"low", "Write", med, false},
+		{"low", "Bash", low, true},
+		{"none", "Bash", low, false},
+	}
+	for _, c := range cases {
+		if got := turboRiskAllowed(c.tool, c.input, c.policy); got != c.expected {
+			t.Errorf("policy=%s tool=%s input=%s: got %v, want %v", c.policy, c.tool, c.input, got, c.expected)
+		}
+	}
+	for env, want := range map[string]string{"": "high", "HIGH": "high", "medium": "medium", "low": "low", "off": "none", "bogus": "high"} {
+		t.Setenv(TurboMaxRiskEnv, env)
+		if got := turboMaxRiskPolicy(); got != want {
+			t.Errorf("env %q: got %q, want %q", env, got, want)
+		}
+	}
+}

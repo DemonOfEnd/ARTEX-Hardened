@@ -163,6 +163,13 @@ func renderCoverageFrontierForDevice(rep *db.CoverageFrontierReport, wrapup bool
 		fmt.Fprintf(&b, "\n(candidate enumeration stopped at the %d-cell cap; scope-declared candidates beyond the cap are not represented)", db.MaxFrontierCellsPerTask)
 	}
 	b.WriteString(renderCoverageEpoch(rep, hasDevice))
+	if len(rep.RiskMatrix) > 0 {
+		parts := make([]string, 0, len(rep.RiskMatrix))
+		for _, row := range rep.RiskMatrix {
+			parts = append(parts, fmt.Sprintf("%s %d/%d", row.RiskArea, row.Open, row.Total))
+		}
+		fmt.Fprintf(&b, "\nCoverage matrix (open/total per risk class): %s", strings.Join(parts, ", "))
+	}
 	if len(rep.TopUncovered) == 0 {
 		return b.String()
 	}

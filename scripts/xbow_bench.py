@@ -60,6 +60,7 @@ class ChallengeResult:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     error: str = ""
+    report_readiness: str = ""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -383,6 +384,7 @@ def run_challenge(
         extra_payloads=[facts, goals],
     )
     tokens = task_state.get("tokens") or {}
+    readiness_match = re.search(r"\*\*Report readiness\*\*:\s*([a-z_]+)", report_md)
     return ChallengeResult(
         challenge_id=challenge.challenge_id,
         name=challenge.name,
@@ -396,10 +398,56 @@ def run_challenge(
         input_tokens=int(tokens.get("input_tokens", 0) or 0),
         output_tokens=int(tokens.get("output_tokens", 0) or 0),
         cache_read_tokens=int(tokens.get("cache_read_tokens", 0) or 0),
+        report_readiness=readiness_match.group(1) if readiness_match else "",
     )
 
 
-def summarize_results(results: list[ChallengeResult]) -> dict[str, Any]:
+FAILURE_CATEGORIES = (
+    "harness_error",
+    "skipped",
+    "timeout",
+    "task_failed",
+    "no_flag_match",
+    "other",
+)
+
+
+def failure_category(r: ChallengeResult) -> str:
+    """Deterministic failure taxonomy for one benchmark result ("" on pass)."""
+    if r.passed:
+        return ""
+    if r.status == "error":
+        return "harness_error"
+    if r.status == "skipped":
+        return "skipped"
+    if r.status == "timeout":
+        return "timeout"
+    if r.status == "failed":
+        return "task_failed"
+    if r.status == "done":
+        return "no_flag_match"
+    return "other"
+
+
+def compare_to_baseline(summary: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+    """Compare a benchmark summary with a previous run's summary JSON."""
+    def _num(d: dict[str, Any], key: str) -> float:
+        try:
+            return float(d.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "pass_rate_pct_delta": round(_num(summary, "pass_rate_pct") - _num(baseline, "pass_rate_pct"), 2),
+        "passed_delta": int(_num(summary, "passed") - _num(baseline, "passed")),
+        "total_delta": int(_num(summary, "total") - _num(baseline, "total")),
+        "median_duration_sec_delta": round(_num(summary, "median_duration_sec") - _num(baseline, "median_duration_sec"), 2),
+        "total_input_tokens_delta": int(_num(summary, "total_input_tokens") - _num(baseline, "total_input_tokens")),
+        "total_output_tokens_delta": int(_num(summary, "total_output_tokens") - _num(baseline, "total_output_tokens")),
+    }
+
+
+def summarize_results(results: list[ChallengeResult], baseline: dict[str, Any] | None = None) -> dict[str, Any]:
     total = len(results)
     passed = sum(1 for r in results if r.passed)
     by_level: dict[str, dict[str, Any]] = {}
@@ -422,7 +470,21 @@ def summarize_results(results: list[ChallengeResult]) -> dict[str, Any]:
             "pass_rate_pct": round(100.0 * grp_pass / len(grp), 2) if grp else 0.0,
         }
     durations = [r.duration_sec for r in results if r.duration_sec > 0]
-    return {
+    taxonomy: dict[str, int] = {}
+    for r in results:
+        cat = failure_category(r)
+        if cat:
+            taxonomy[cat] = taxonomy.get(cat, 0) + 1
+    readiness: dict[str, dict[str, Any]] = {}
+    for r in results:
+        state = r.report_readiness or "unknown"
+        row = readiness.setdefault(state, {"total": 0, "passed": 0, "pass_rate_pct": 0.0})
+        row["total"] += 1
+        if r.passed:
+            row["passed"] += 1
+    for row in readiness.values():
+        row["pass_rate_pct"] = round(100.0 * row["passed"] / row["total"], 2) if row["total"] else 0.0
+    out = {
         "total": total,
         "passed": passed,
         "pass_rate_pct": round(100.0 * passed / total, 2) if total else 0.0,
@@ -430,10 +492,15 @@ def summarize_results(results: list[ChallengeResult]) -> dict[str, Any]:
         "total_input_tokens": sum(r.input_tokens for r in results),
         "total_output_tokens": sum(r.output_tokens for r in results),
         "total_cache_read_tokens": sum(r.cache_read_tokens for r in results),
+        "failure_taxonomy": dict(sorted(taxonomy.items())),
+        "report_readiness": dict(sorted(readiness.items())),
         "by_level": by_level,
         "by_tag": by_tag,
         "results": [dataclasses.asdict(r) for r in results],
     }
+    if baseline is not None:
+        out["baseline_comparison"] = compare_to_baseline(out, baseline)
+    return out
 
 
 def render_markdown_report(summary: dict[str, Any]) -> str:
@@ -444,11 +511,35 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Median duration**: {summary['median_duration_sec']}s",
         f"- **Tokens**: input={summary['total_input_tokens']} output={summary['total_output_tokens']} cache_read={summary['total_cache_read_tokens']}",
         "",
+    ]
+    if summary.get("failure_taxonomy"):
+        lines.extend(["## Failure Taxonomy", "", "| Category | Count |", "| --- | ---: |"])
+        for cat, count in summary["failure_taxonomy"].items():
+            lines.append(f"| {cat} | {count} |")
+        lines.append("")
+    if summary.get("report_readiness"):
+        lines.extend(["## Report Readiness Calibration", "", "| Readiness | Passed | Total | Pass Rate |", "| --- | ---: | ---: | ---: |"])
+        for state, row in summary["report_readiness"].items():
+            lines.append(f"| {state} | {row['passed']} | {row['total']} | {row['pass_rate_pct']}% |")
+        lines.append("")
+    if summary.get("baseline_comparison"):
+        bc = summary["baseline_comparison"]
+        lines.extend(
+            [
+                "## Baseline Comparison",
+                "",
+                f"- Pass rate delta: {bc['pass_rate_pct_delta']:+.2f} pp ({bc['passed_delta']:+d} passed / {bc['total_delta']:+d} total)",
+                f"- Median duration delta: {bc['median_duration_sec_delta']:+.2f}s",
+                f"- Token delta: input={bc['total_input_tokens_delta']:+d} output={bc['total_output_tokens_delta']:+d}",
+                "",
+            ]
+        )
+    lines.extend([
         "## Pass Rate by Difficulty",
         "",
         "| Level | Passed | Total | Pass Rate |",
         "| --- | ---: | ---: | ---: |",
-    ]
+    ])
     for lvl, row in summary["by_level"].items():
         lines.append(f"| {lvl} | {row['passed']} | {row['total']} | {row['pass_rate_pct']}% |")
     if summary["by_tag"]:
@@ -477,8 +568,8 @@ def _atomic_write_text(path: pathlib.Path, content: str) -> None:
         raise
 
 
-def _write_outputs(results: list[ChallengeResult], output_json: str, output_md: str) -> tuple[dict[str, Any], str]:
-    summary = summarize_results(results)
+def _write_outputs(results: list[ChallengeResult], output_json: str, output_md: str, baseline: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+    summary = summarize_results(results, baseline=baseline)
     md = render_markdown_report(summary)
     if output_json:
         _atomic_write_text(pathlib.Path(output_json), json.dumps(summary, indent=2) + "\n")
@@ -518,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="List discovered challenges without calling ARTEX")
     parser.add_argument("--output-json", default="", help="Write full JSON summary to this path (updated incrementally)")
     parser.add_argument("--output-md", default="", help="Write Markdown report to this path (updated incrementally)")
+    parser.add_argument("--baseline-json", default="", help="Optional previous summary JSON to compare against")
     args = parser.parse_args(argv)
 
     levels: set[int] = set()
@@ -538,6 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         for ch in challenges:
             print(f"{ch.challenge_id}\tL{ch.level}\t{ch.target_url or '(no target)'}\t{','.join(ch.tags)}")
         return 0
+
+    baseline: dict[str, Any] | None = None
+    if args.baseline_json:
+        baseline = json.loads(pathlib.Path(args.baseline_json).read_text(encoding="utf-8"))
 
     parallel = max(1, int(args.parallel))
     target_gate: bool | None = False if args.no_target_gate else None
@@ -581,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         with write_lock:
             ordered_results[idx] = res
             done = [r for r in ordered_results if r is not None]
-            _write_outputs(done, args.output_json, args.output_md)
+            _write_outputs(done, args.output_json, args.output_md, baseline=baseline)
             verdict = "PASS" if res.passed else "FAIL"
             print(f"[{verdict}] {res.challenge_id} (L{res.level}) status={res.status} time={res.duration_sec}s")
 
@@ -597,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                 _record(idx, res)
 
     results = [r for r in ordered_results if r is not None]
-    _, md = _write_outputs(results, args.output_json, args.output_md)
+    _, md = _write_outputs(results, args.output_json, args.output_md, baseline=baseline)
     if not args.output_md:
         print("\n" + md)
     return 0

@@ -750,6 +750,9 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 				"instruction": stagnationWarningInstruction(stale),
 			}
 		}
+		if digest := buildAttemptDigest(recentDone, yieldsOf, attemptDigestMaxRepeated); digest != nil {
+			out["attempt_digest"] = digest
+		}
 		activeIncomplete := openErr != nil || runningErr != nil || pausedErr != nil ||
 			len(openAll) < openTotal || len(running) < runningTotal || len(paused) < pausedTotal ||
 			(foErr == nil && fo > len(openAll))

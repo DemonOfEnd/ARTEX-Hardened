@@ -500,3 +500,29 @@ func TestWorkerCoverageFrontierBlock(t *testing.T) {
 		t.Fatalf("disabled coverage must render empty worker frontier block, got %q", gotDisabled)
 	}
 }
+
+func TestCoverageMatrixRowCounts(t *testing.T) {
+	rep := db.BuildFrontierSummary(db.TaskModeCoverage, "web_api", []string{"sqli", "authn_authz"}, []db.FrontierCell{
+		{Surface: "/login", RiskArea: "sqli", Vector: "http:GET", State: db.FrontierStateUntested},
+		{Surface: "/login", RiskArea: "sqli", Vector: "http:POST", State: db.FrontierStateRunning},
+		{Surface: "/login", RiskArea: "sqli", Vector: "http:PUT", State: db.FrontierStateVerifiedClean},
+		{Surface: "/me", RiskArea: "idor", Vector: "http:GET", State: db.FrontierStateUntested},
+	}, 10)
+	if len(rep.RiskMatrix) != 3 {
+		t.Fatalf("matrix = %+v", rep.RiskMatrix)
+	}
+	// sorted: authn_authz (configured, empty), idor, sqli
+	if rep.RiskMatrix[0].RiskArea != "authn_authz" || rep.RiskMatrix[0].Total != 0 {
+		t.Fatalf("first row = %+v", rep.RiskMatrix[0])
+	}
+	if rep.RiskMatrix[2].RiskArea != "sqli" || rep.RiskMatrix[2].Total != 3 || rep.RiskMatrix[2].Open != 2 {
+		t.Fatalf("sqli row = %+v", rep.RiskMatrix[2])
+	}
+	if rep.RiskMatrix[1].RiskArea != "idor" || rep.RiskMatrix[1].Open != 1 {
+		t.Fatalf("idor row = %+v", rep.RiskMatrix[1])
+	}
+	rendered := renderCoverageFrontierForDevice(rep, false, newDataEnvelope(), false)
+	if !strings.Contains(rendered, "Coverage matrix (open/total per risk class): authn_authz 0/0, idor 1/1, sqli 2/3") {
+		t.Fatalf("matrix missing in render: %q", rendered)
+	}
+}

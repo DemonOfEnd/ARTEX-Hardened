@@ -1525,6 +1525,38 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 
 // --- handlers ---
 
+// healthComponents reports the status of the server's main runtime components
+// to a signed-in caller only. It exposes states, never credentials, addresses or
+// configuration values (the raw EGRESS_MODE is reduced to enforce/off).
+func (s *Server) healthComponents(r *http.Request) map[string]any {
+	out := map[string]any{}
+	dbState := "not_configured"
+	if s.m != nil && s.m.pg != nil {
+		if s.readyPG.check(r.Context(), func(ctx context.Context) error { return s.m.pg.PingContext(ctx) }) {
+			dbState = "ok"
+		} else {
+			dbState = "unavailable"
+		}
+	}
+	out["database"] = dbState
+	sandboxMode := strings.ToLower(strings.TrimSpace(s.sandboxMode))
+	if sandboxMode == "" {
+		sandboxMode = "off"
+	}
+	out["sandbox"] = sandboxMode
+	egress := strings.ToLower(strings.TrimSpace(os.Getenv("EGRESS_MODE")))
+	if egress != "enforce" {
+		egress = "off"
+	}
+	out["egress_guard"] = egress
+	iso := s.isolation.Mode
+	if iso == "" {
+		iso = "unknown"
+	}
+	out["isolation"] = iso
+	return out
+}
+
 // health answers without a token (requireAuth exempts it), but only a caller
 // with a valid session gets the service name and version; the web UI's
 // preferences panel reads the version, and sends its token.
@@ -1538,6 +1570,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
 	}
+	out["components"] = s.healthComponents(r)
 	// Opt-in only (ARTEX_UPDATE_CHECK); off, this returns "" without any request.
 	if latest := updates.newerVersion(r.Context(), time.Now(), BuildVersion); latest != "" {
 		out["latest_version"] = latest
