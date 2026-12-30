@@ -24,6 +24,12 @@ function findingLabel(finding: Finding) {
   return finding.name?.trim() || finding.vulnclass.trim() || t("Uncategorized");
 }
 
+// Canonical selection key: the standalone finding row id when present, else
+// the graph node id (legacy in-task findings without a standalone row).
+function findingRef(finding: Finding) {
+  return finding.finding_id || finding.node_id || finding.id;
+}
+
 export function RetestsTab({ taskId }: { taskId: string }) {
   const [state, dispatch] = React.useReducer(retestsTabReducer, initialRetestsTabState);
   const { selectedId, refreshVersion } = state;
@@ -62,7 +68,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
 
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
-  const selected = findings.find((finding) => finding.id === selectedId);
+  const selected = findings.find((finding) => findingRef(finding) === selectedId);
 
   return (
     <div className="flex flex-col gap-4">
@@ -90,14 +96,14 @@ export function RetestsTab({ taskId }: { taskId: string }) {
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
             {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
             {findings.map((finding, index) => (
-              <React.Fragment key={finding.id}>
+              <React.Fragment key={findingRef(finding)}>
                 {index > 0 ? <Separator className="my-1" /> : null}
                 <Button
-                  variant={finding.id === selectedId ? "secondary" : "ghost"}
+                  variant={findingRef(finding) === selectedId ? "secondary" : "ghost"}
                   className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-start"
                   aria-label={t("Select vulnerability: {name}", { name: findingLabel(finding) })}
-                  aria-pressed={finding.id === selectedId}
-                  onClick={() => dispatch({ type: "findingSelected", id: finding.id })}
+                  aria-pressed={findingRef(finding) === selectedId}
+                  onClick={() => dispatch({ type: "findingSelected", id: findingRef(finding) })}
                 >
                   <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
                   <span className="flex flex-wrap items-center gap-2">

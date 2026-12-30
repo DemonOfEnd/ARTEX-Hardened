@@ -34,6 +34,13 @@ function findingLabel(finding: Finding): string {
   return t("Uncategorized");
 }
 
+// Findings without a standalone row are keyed by their graph node, so a
+// legacy node id that happens to equal another finding's row id cannot collide.
+function findingRowKey(f: Finding): string {
+  if (f.finding_id) return `finding:${f.finding_id}`;
+  return `node:${f.node_id ?? f.id}`;
+}
+
 function Row({
   f,
   contextTaskId,
@@ -204,12 +211,12 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;
     const prev = f.status;
-    setFindings((cur) => cur.map((x) => (x.id === f.id ? { ...x, status: next } : x)));
+    setFindings((cur) => cur.map((x) => (x.finding_id === f.finding_id ? { ...x, status: next } : x)));
     try {
       await api.setFindingStatus(f.finding_id, next);
       toast.success(t('Marked as "{status}"', { status: statusMeta("finding", next).label }));
     } catch (e) {
-      setFindings((cur) => cur.map((x) => (x.id === f.id ? { ...x, status: prev } : x)));
+      setFindings((cur) => cur.map((x) => (x.finding_id === f.finding_id ? { ...x, status: prev } : x)));
       toast.error(t("Update failed: {error}", { error: (e as Error).message }));
     }
   }, []);
@@ -219,7 +226,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     .sort((a, b) => {
       const compared = Date.parse(a.ts) - Date.parse(b.ts);
       if (compared !== 0) return sortPreference.direction === "asc" ? compared : -compared;
-      return b.id.localeCompare(a.id, undefined, { numeric: true });
+      return (b.node_id ?? b.id).localeCompare(a.node_id ?? a.id, undefined, { numeric: true });
     });
 
   return (
@@ -251,7 +258,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           </button>
         </div>
         {items.map((f) => (
-          <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
+          <Row key={findingRowKey(f)} f={f} contextTaskId={taskId} onStatus={onStatus} />
         ))}
         {items.length === 0 && (
           <p className="px-4 py-8 text-center text-muted-foreground text-sm">

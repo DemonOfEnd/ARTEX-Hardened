@@ -147,7 +147,7 @@ export type FindingReport =
 // cannot update a similarly-named node in another expanded group.
 export function findingRowKey(finding: Finding): string {
   if (finding.finding_id) return `finding:${finding.finding_id}`;
-  return `node:${finding.task_id ?? UNASSIGNED_TASK}:${finding.id}`;
+  return `node:${finding.task_id ?? UNASSIGNED_TASK}:${finding.node_id ?? finding.id}`;
 }
 
 export function isSameFinding(left: Finding, right: Finding): boolean {

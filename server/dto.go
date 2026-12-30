@@ -383,8 +383,9 @@ type FindingDTO struct {
 	Counterevidence       string                     `json:"counterevidence,omitempty"`      // what was tested and did not work; optional
 	ConfidenceRationale   string                     `json:"confidence_rationale,omitempty"` // why the conclusion holds; optional
 
-	ID          string `json:"id"`
+	ID          string `json:"id"`                   // canonical finding handle: the standalone row id when one exists, else the legacy exploration node id
 	FindingID   string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	NodeID      string `json:"node_id,omitempty"`    // exploration graph node id (origin of the finding)
 	VulnClass   string `json:"vulnclass"`
 	CWE         string `json:"cwe,omitempty"`
 	Name        string `json:"name"`         // vulnerability name; auto-derived from summary or vulnclass when blank
@@ -464,6 +465,7 @@ func findingDTO(n *db.Node) FindingDTO {
 	name = db.ResolveFindingName(name, p.Summary, p.VulnClass)
 	d := FindingDTO{
 		ID:        i64s(n.ID),
+		NodeID:    i64s(n.ID),
 		VulnClass: p.VulnClass,
 		CWE:       knowledge.CanonicalCWE(p.VulnClass),
 		Name:      name,
@@ -496,7 +498,8 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		d := findingDTO(n)
 		d.TaskID = taskID
 		d.TaskDescription = description
-		if m, ok := meta[n.ID]; ok {
+		if m, ok := meta[n.ID]; ok && m.ID > 0 {
+			d.ID = i64s(m.ID) // list `id` and detail `id` are the same canonical handle
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
@@ -549,6 +552,9 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		TS:          rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
+	if f.NodeID != nil {
+		d.NodeID = i64s(*f.NodeID)
+	}
 	if f.TaskID != nil {
 		d.TaskID = i64s(*f.TaskID)
 		d.TaskDescription = f.TaskDescription

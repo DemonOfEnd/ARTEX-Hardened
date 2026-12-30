@@ -345,6 +345,20 @@ const (
 	maxAssetPageSize     = 200
 )
 
+// parseAssetTypeFilter validates the optional type query parameter of the
+// asset list. Empty and "all" mean no type filter; every other value must be a
+// real asset type so a typo is a client error instead of an empty page.
+func parseAssetTypeFilter(raw string) (string, bool) {
+	typ := strings.ToLower(strings.TrimSpace(raw))
+	if typ == "" || typ == "all" {
+		return "", true
+	}
+	if !db.ValidAssetType(typ) {
+		return "", false
+	}
+	return typ, true
+}
+
 func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	as := s.assetStore()
 	if as == nil {
@@ -352,7 +366,11 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	typ := q.Get("type")
+	typ, ok := parseAssetTypeFilter(q.Get("type"))
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "unsupported asset type: "+q.Get("type")+" (expected root_domain, ip, subdomain, app, service, endpoint, or all)")
+		return
+	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	if limit <= 0 {
@@ -400,9 +418,6 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 				assets, err = as.QueryByTask(taskID, typ, limit, offset)
 			}
 		default:
-			if typ == "" {
-				typ = "root_domain"
-			}
 			total, err = as.CountByType(typ)
 			if err == nil && offset < total {
 				assets, err = as.QueryByType(typ, limit, offset)

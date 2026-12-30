@@ -1144,7 +1144,20 @@ RETURNING id`,
 // Query helpers
 // =====================================================================
 
-// QueryByType returns assets rows of a given type, newest first.
+// ValidAssetType reports whether typ is one of the asset types accepted by the
+// assets table. An empty string is not a type; callers that treat it as an
+// unfiltered list must handle that explicitly.
+func ValidAssetType(typ string) bool {
+	switch typ {
+	case "root_domain", "ip", "subdomain", "app", "service", "endpoint":
+		return true
+	}
+	return false
+}
+
+// QueryByType returns assets rows of a given type, newest first. An empty typ
+// returns assets of every type, matching the optional type filter used by the
+// company and task queries.
 func (s *AssetStore) QueryByType(typ string, limit, offset int) ([]*Asset, error) {
 	if limit <= 0 {
 		limit = 50
@@ -1152,10 +1165,11 @@ func (s *AssetStore) QueryByType(typ string, limit, offset int) ([]*Asset, error
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := s.db.Query(assetSelectCols+`
-WHERE type = $1
-ORDER BY last_seen DESC, id DESC
-LIMIT $2 OFFSET $3`, typ, limit, offset)
+	q := assetSelectCols + ` WHERE TRUE`
+	var args []any
+	q += typeClause(&args, typ)
+	q += pageClause(&args, limit, offset)
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1163,10 +1177,14 @@ LIMIT $2 OFFSET $3`, typ, limit, offset)
 	return scanAssets(rows)
 }
 
-// CountByType returns the total number of assets of a type (for server-side pagination).
+// CountByType returns the total number of assets of a type (for server-side
+// pagination). An empty typ counts assets of every type.
 func (s *AssetStore) CountByType(typ string) (int, error) {
+	q := `SELECT count(*) FROM assets WHERE TRUE`
+	var args []any
+	q += typeClause(&args, typ)
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM assets WHERE type = $1`, typ).Scan(&n)
+	err := s.db.QueryRow(q, args...).Scan(&n)
 	return n, err
 }
 

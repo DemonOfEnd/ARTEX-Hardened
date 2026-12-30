@@ -581,8 +581,9 @@ export interface Finding {
   verification_note?: string; // why the status was reached; empty when verified
   counterevidence?: string; // what was tested and did not work; optional, omitted when empty
   confidence_rationale?: string; // why the conclusion holds; optional, omitted when empty
-  id: string;
+  id: string; // canonical finding handle: standalone row id when present, else the legacy node id
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
+  node_id?: string; // exploration graph node id that produced the finding
   vulnclass: string;
   cwe?: string; // canonical CWE ID when vulnclass matches the embedded CWE catalog
   name?: string; // vulnerability name; display falls back to vulnclass when empty

@@ -290,4 +290,16 @@ ARTEX-Hardened в проверенном объёме демонстрирует
 | Минимальная CSP без `default-src`/`script-src`/`connect-src` | Политика расширена: `default-src 'self'`, `script-src 'self' 'unsafe-inline'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data: blob:`, `font-src 'self' data:`, `connect-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors ...`. `'unsafe-inline'` оставлен для inline-бутстрапа Next.js и стилей React | `server/security_headers.go`, тесты заголовков |
 | Предупреждение `EGRESS ENFORCEMENT IS OFF` вводило в заблуждение | Текст уточняет, что выключен опциональный `egress-guard`, а per-task sandbox-egress (`ARTEX_SANDBOX=required`) действует независимо | `server/isolation.go` |
 
-Не изменялись (остаются рекомендациями): заглушка `/api/gc`, дефолтный фильтр `type=root_domain` в `GET /api/assets`, двойная нумерация findings (`id` node vs `finding_id`), цикл planner-recovery при отсутствии прогресса, `egress-guard`/`EGRESS_MODE=enforce`.
+Не изменялись (остаются рекомендациями): цикл planner-recovery при отсутствии прогресса, `egress-guard`/`EGRESS_MODE=enforce`.
+
+---
+
+## 9. Улучшения основного функционала (2026-12-30)
+
+| Улучшение | Что сделано | Файлы |
+|---|---|---|
+| `GET /api/assets`: скрытый фильтр и нестрогая валидация | Пустой `type` и `type=all` теперь означают «все типы» (без скрытого `root_domain`); неизвестный тип возвращает 400 `unsupported asset type` вместо пустой страницы; `QueryByType`/`CountByType` с пустым типом работают по всем типам | `server/assets.go`, `db/assets.go`, `db/assets_all_types_test.go`, `server/improvements_test.go` |
+| `POST /api/gc`: заглушка | Реализована реальная очистка по запросу: удаление traffic-обменов старше `ttl` секунд (по умолчанию 86400, проверка диапазона) + штатный evidence-GC (непривязанные снимки и orphan-файлы после 24-часового grace). Привязанные к findings доказательства не затрагиваются. Ответ содержит `removed`, `traffic_deleted`, `evidence_marked_unreferenced`, `evidence_snapshots_deleted`, `evidence_files_deleted`, `ttl_seconds` | `server/gc.go`, `server/server.go`, `evidence/store.go`, `evidence/store_stats_test.go`, `server/improvements_test.go` |
+| Несогласованность `id` и `finding_id` у findings | `id` в списке и detail теперь единый канонический идентификатор: id строки `findings`, если она есть, иначе (legacy-узел без строки) id узла. Графовый id вынесен в отдельное поле `node_id`; UI-ключи и выбор ретеста используют канонический id/`node_id`, не смешивая нумерации | `server/dto.go`, `web/src/lib/types.ts`, `web/src/app/(main)/function/findings/_components/findings-table.tsx`, `web/src/app/(main)/function/tasks/detail/_tabs/findings-tab.tsx`, `web/src/app/(main)/function/tasks/detail/_tabs/retests-tab.tsx`, `server/improvements_test.go` |
+
+Проверки: `go build ./...`, `go vet ./server ./db ./evidence`, компиляция всех тестовых пакетов (`go test ./... -run '^$'`) — OK. Чистые unit-тесты новых функций прошли. PG-зависимые тесты (`TestListAssetsTypeValidationAndAllTypes`, `TestQueryAndCountByTypeEmptyMeansAllTypes`, `TestCollectWithStatsReportsGraceThenRemoval`) локально пропущены, так как `ARTEX_PG_DSN` не задан; UI-тесты локально недоступны без `web/node_modules`.

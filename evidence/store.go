@@ -548,16 +548,37 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 	})
 }
 
+// CollectResult reports what one evidence cleanup pass changed.
+type CollectResult struct {
+	MarkedUnreferenced int64 `json:"marked_unreferenced"`
+	SnapshotsDeleted   int64 `json:"snapshots_deleted"`
+	FilesDeleted       int64 `json:"files_deleted"`
+}
+
+// Collect runs one evidence cleanup pass. Snapshots and body files with no
+// bound finding are retained for 24 hours before removal.
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
-WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
+	_, err := s.CollectWithStats(ctx, now)
+	return err
+}
+
+// CollectWithStats is Collect with a report of the rows and files removed, so
+// an operator-triggered sweep can show what it did.
+func (s *Store) CollectWithStats(ctx context.Context, now time.Time) (CollectResult, error) {
+	var out CollectResult
+	err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
+WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM traffic_evidence_snapshots s WHERE unreferenced_at<$1
-AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now.Add(-24*time.Hour)); err != nil {
+		out.MarkedUnreferenced, _ = res.RowsAffected()
+		res, err = tx.Exec(`DELETE FROM traffic_evidence_snapshots s WHERE unreferenced_at<$1
+AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now.Add(-24*time.Hour))
+		if err != nil {
 			return err
 		}
+		out.SnapshotsDeleted, _ = res.RowsAffected()
 		rows, err := tx.Query(`SELECT req_hash FROM traffic_evidence_snapshots UNION SELECT resp_hash FROM traffic_evidence_snapshots`)
 		if err != nil {
 			return err
@@ -597,7 +618,11 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 				if now.Sub(info.ModTime()) < 24*time.Hour {
 					return nil
 				}
-				return os.Remove(path)
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+				out.FilesDeleted++
+				return nil
 			})
 			if err != nil {
 				return err
@@ -605,6 +630,7 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		}
 		return nil
 	})
+	return out, err
 }
 
 func (s *Store) RunGC(ctx context.Context) {
