@@ -322,7 +322,9 @@ worker remains confined to the intent it claimed.
 - **Verified findings**: findings carry a POE level, a verification status and a note; a finding is
   `verified` only when a bound proof/response and verbatim evidence quotes support it. Gzip/deflate
   bodies are decoded before the quote check. The findings table supports bulk status updates, and
-  the report and export show each finding's proof strength next to its status.
+  the report and export show each finding's proof strength next to its status. In API responses a
+  finding's `id` is its canonical handle (the standalone findings-table row id when one exists,
+  otherwise the legacy exploration node id); the graph node id is exposed separately as `node_id`.
 - **Traffic replay**: open a captured exchange and replay the recorded request (method, URL,
   headers and stored body) from the traffic detail; replay stays disabled while only the body
   preview is loaded.
@@ -386,6 +388,10 @@ worker remains confined to the intent it claimed.
   or untested, with linked intents, facts and findings per node.
 - **Company-scoped asset graph**: shared across tasks, deduplicated by the program, with
   domain → subdomain → service → endpoint containment.
+- **Asset API**: `GET /api/assets` accepts an optional `type` filter
+  (`root_domain`, `ip`, `subdomain`, `app`, `service`, `endpoint`); an omitted type or `type=all`
+  returns every asset type, and an unknown type is a `400`. `POST /api/assets` requires an
+  `assets` array and always returns `results`/`errors` arrays.
 - **ScopeSentry sync**: pull asset data from a
   [ScopeSentry](https://github.com/Autumn-27/ScopeSentry) instance by project or task, merged by
   company scope into the asset graph for agents to explore.
@@ -1031,8 +1037,11 @@ that is not a trusted proxy; from any other peer the header is ignored. Trust on
 a trusted peer can claim any client address.
 
 **Security headers**: every response carries `X-Content-Type-Options: nosniff`, a same-origin
-referrer policy and a `frame-ancestors 'self'` CSP; console documents additionally get a
-`Permissions-Policy` and COOP/CORP. `Strict-Transport-Security` is sent only when the request is
+referrer policy and a restrictive CSP (`default-src 'self'`, same-origin scripts/styles with
+`'unsafe-inline'` for the Next.js bootstrap and React styles, `img-src 'self' data: blob:`,
+`font-src 'self' data:`, `connect-src 'self'`, `object-src 'none'`, `base-uri 'self'`,
+`form-action 'self'`, and `frame-ancestors 'self'` by default); console documents additionally get
+a `Permissions-Policy` and COOP/CORP. `Strict-Transport-Security` is sent only when the request is
 known to be HTTPS: directly over TLS, or via `X-Forwarded-Proto: https` from a trusted proxy. The
 same list above enables it, so with nginx in front, the 443 server answers with HSTS after you set
 `ARTEX_TRUSTED_PROXIES`.
@@ -1076,6 +1085,16 @@ content before sharing.
 
 See [Reviewing a published vulnerability advisory](docs/operator-advisory-review.md) for the
 CVE and GHSA review workflow.
+
+### Disk usage and cleanup
+
+Recorded HTTP exchanges can be pruned automatically with the `traffic_retention_days` setting
+(`0` keeps traffic forever; `POST /api/traffic/retention/run` runs the configured sweep now).
+`POST /api/gc?ttl=<seconds>` is an operator-triggered cleanup: it deletes recorded exchanges
+older than `ttl` seconds (default 24 hours) and runs the evidence-store sweep, which removes
+unbound evidence snapshots and orphaned body files after a 24-hour grace period. Evidence bound
+to a finding is never removed by traffic cleanup or `/api/gc`. The response reports `removed`,
+`traffic_deleted`, and the evidence snapshot/file counters.
 
 ### Backups
 
